@@ -10,6 +10,7 @@ data class ApiConfigEntity(
     var baseUrl: String = "https://api.deepseek.com/v1/chat/completions",
     var apiKeyEncrypted: String = "",   // 加密后的 API Key
     var model: String = "deepseek-chat",
+    var visionModel: String = "deepseek-flash",  // 支持视觉（图片输入）的模型
     var maxTokens: Int = 1024,
     var temperature: Float = 0.8f,
     var enableFallback: Boolean = true,

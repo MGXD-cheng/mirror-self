@@ -8,6 +8,8 @@ import com.mgxd.mirror.data.db.entity.FactMemoryEntity
 import com.mgxd.mirror.data.db.entity.ScheduleEventEntity
 import com.mgxd.mirror.data.db.entity.UserProfileEntity
 import com.mgxd.mirror.data.network.AiRepository
+import com.mgxd.mirror.data.network.ApiHttpException
+import com.mgxd.mirror.data.network.ApiKeyMissingException
 import com.mgxd.mirror.domain.ActiveGreetings
 import com.mgxd.mirror.domain.ActiveMessenger
 import com.mgxd.mirror.domain.EntityCuriosity
@@ -17,6 +19,7 @@ import com.mgxd.mirror.domain.ProfileAnalyzer
 import com.mgxd.mirror.domain.PromptBuilder
 import com.mgxd.mirror.domain.ScheduleGenerator
 import com.mgxd.mirror.util.CryptoManager
+import com.mgxd.mirror.util.NetworkMonitor
 import com.mgxd.mirror.util.SensitiveDataMasker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -26,10 +29,34 @@ import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
 /**
+ * 一次聊天发送的结果。
+ * 失败时 [needRetry] 为 true，界面把用户那条消息标红并提供"重发"。
+ */
+data class ChatSendResult(
+    val ok: Boolean,
+    val errorMessage: String? = null,
+    val needRetry: Boolean = false
+)
+
+/**
+ * AI 整理记忆库的预览结果（不会直接改库）。
+ * [items] 为整理后的完整列表（id>0 表示更新已有，id=0 表示新增）；
+ * [removedIds] 为原库中未出现在结果里的条目（待删除）。
+ */
+data class OrganizePreview(
+    val items: List<FactMemoryEntity>,
+    val removedIds: List<Long>,
+    val errorMessage: String? = null
+) {
+    val isEmpty: Boolean get() = items.isEmpty() && removedIds.isEmpty()
+}
+
+/**
  * 数据聚合仓库：统一协调数据库、AI 服务、画像学习、日程生成。
  */
 class MirrorRepository(context: Context) {
 
+    private val appContext: Context = context.applicationContext
     private val db = AppDatabase.getInstance(context)
     private val aiRepository = AiRepository()
 
@@ -121,19 +148,40 @@ class MirrorRepository(context: Context) {
         return db.chatMessageDao.getRecent(limit).sortedBy { it.timestamp }
     }
 
+    /**
+     * 分页：取比 [beforeTs] 更早的一页（升序返回）。
+     * 聊天页上滑/下拉加载更多时使用，每页默认 50 条。
+     */
+    suspend fun getMessagesBefore(beforeTs: Long, limit: Int = 50): List<ChatMessageEntity> {
+        return db.chatMessageDao.getPageBefore(beforeTs, limit).sortedBy { it.timestamp }
+    }
+
+    /** 删除单条消息（条目 3：可单条删除） */
+    suspend fun deleteMessage(id: Long) {
+        db.chatMessageDao.delete(id)
+    }
+
+    /** 全部消息（导出用） */
+    suspend fun getAllMessages(): List<ChatMessageEntity> = db.chatMessageDao.getAll()
+
     suspend fun saveMessage(
         sender: String,
         content: String,
-        timestamp: Long = System.currentTimeMillis()
+        timestamp: Long = System.currentTimeMillis(),
+        imagePath: String = "",
+        status: String = ChatMessageEntity.STATUS_SENT
     ): ChatMessageEntity {
         val msg = ChatMessageEntity(
             sender = sender,
             content = content,
             timestamp = timestamp,
-            isSensitive = isSensitive(content)
+            isSensitive = isSensitive(content),
+            status = status,
+            imagePath = imagePath
         )
-        db.chatMessageDao.insert(msg)
-        db.chatMessageDao.trimOldMessages()
+        val id = db.chatMessageDao.insert(msg)
+        msg.id = id
+        // 注意：不再裁剪历史消息（v2.0 起全量保留，界面靠分页加载）
         return msg
     }
 
@@ -165,55 +213,122 @@ class MirrorRepository(context: Context) {
     }
 
     /**
-     * 用户发消息 → 学习画像 → 构建 XML 提示词 → 调用 AI → 失败走本地兜底。
-     * AI 回复会拆成逐句的独立消息，模拟真人聊天节奏。
-     * 返回 AI（或兜底）回复原文。
+     * 按话题复杂度动态决定上下文轮数（返回"轮"，1 轮 = 用户 + 镜像各一条）。
+     * - 打招呼 / 短句闲聊：4 轮（8 条）
+     * - 一般聊天：8 轮（16 条）
+     * - 倾诉、回忆往事、追问细节、做计划：15 轮（30 条）
+     *
+     * 更早的内容不丢弃，而是走画像里的 chatSummary（滚动摘要）。
      */
-    suspend fun sendUserMessage(userInput: String): String = withContext(Dispatchers.IO) {
-        // 0. 处理上一轮追问的答案（先于回复逻辑，让回答立即生效）
+    private fun pickContextTurns(userInput: String): Int {
+        val deepSignals = listOf(
+            "为什么", "怎么回事", "还记得", "之前", "那次", "以前", "当时", "聊聊", "说说",
+            "我想说", "难受", "烦", "帮我想", "计划", "最近", "一直", "老是", "压力", "纠结"
+        )
+        val isDeep = deepSignals.any { userInput.contains(it) }
+        return when {
+            userInput.length <= 8 && !isDeep -> 4
+            isDeep -> 15
+            else -> 8
+        }
+    }
+
+    /**
+     * 用户发消息 → 学习画像 → 构建多轮消息 → **流式**调用 AI → 逐句落库。
+     *
+     * v2.0 语义变化：
+     * - 不再使用本地兜底回复；无网络 / 接口失败时把用户消息标记为 failed，界面提示并可一键重发
+     * - 回复通过 [onDelta] 增量回调（IO 线程），界面一边收一边显示
+     * - 人格锁定（personaLocked）开启时：不学习、不写记忆库、不更新画像
+     */
+    suspend fun sendUserMessage(
+        userInput: String,
+        imagePath: String = "",
+        onDelta: (String) -> Unit = {}
+    ): ChatSendResult = withContext(Dispatchers.IO) {
         val profile0 = getProfile()
-        if (profile0.askEnabled) {
-            processFollowUpAnswer(userInput, profile0)
+        val online = NetworkMonitor.isOnline(appContext)
+
+        // 1. 用户消息先落库（乐观上屏；失败时标红供重发）
+        val userMsg = saveMessage("user", userInput, imagePath = imagePath)
+        if (!online) {
+            db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
+            return@withContext ChatSendResult(false, "另一个我当前不在线哦~", needRetry = true)
         }
 
-        // 1. 保存用户消息并学习画像 + 提取细节记忆
-        val userMsg = saveMessage("user", userInput)
-        val profile = getProfile()
-        ProfileAnalyzer.learnFromMessage(profile, userInput)
-        db.userProfileDao.upsert(profile)
-        extractFactsFromUserMessage(userInput, userMsg.id)
+        // 2. 学习画像 / 提取记忆（人格锁定时全部跳过）
+        if (!profile0.personaLocked) {
+            try {
+                if (profile0.askEnabled) processFollowUpAnswer(userInput, profile0)
+                val learnProfile = getProfile()
+                ProfileAnalyzer.learnFromMessage(learnProfile, userInput)
+                db.userProfileDao.upsert(learnProfile)
+                extractFactsFromUserMessage(userInput, userMsg.id)
+            } catch (e: Exception) {
+                // 学习失败不阻断聊天主流程
+            }
+        }
 
-        // 2. 构建提示词（含随机回复长度 + 相关记忆引用）
-        val replyLength = pickReplyLength()
+        // 3. 构建消息（system + 动态长度的真实历史 + 当前输入）
+        val profile = getProfile()
         val now = LocalDate.now()
-        val events = ensureScheduleForDate(now)
-        val recent = getRecentMessages(10)
+        val events = runCatching { ensureScheduleForDate(now) }.getOrDefault(emptyList())
+        val contextTurns = pickContextTurns(userInput)
+        val history = getRecentMessages(contextTurns * 2).map { m ->
+            m.copy(content = SensitiveDataMasker.mask(m.content))
+        }
         val relevantFacts = relevantFactsFor(userInput)
-        val systemPrompt = PromptBuilder.buildSystemPrompt(
+        // 图片消息（条目 1）：本地文件 → base64，交给视觉模型
+        val imageBase64 = if (imagePath.isNotBlank()) {
+            com.mgxd.mirror.util.ImageUtil.toBase64(imagePath)
+        } else null
+        // 遇到不认识的梗 / 新词时联网查一下（条目 16）；失败不影响回复
+        val webContext = if (!profile.personaLocked) {
+            runCatching { searchUnknownTerm(userInput) }.getOrDefault("")
+        } else ""
+
+        val messages = PromptBuilder.buildMessages(
             profile = profile,
             todayEvents = events,
-            recentHistory = recent.map { msg ->
-                msg.copy(content = SensitiveDataMasker.mask(msg.content))
-            },
+            history = history,
+            currentInput = SensitiveDataMasker.mask(userInput),
             currentDate = now.format(dateFmt),
             currentWeekday = weekdayNames[now.dayOfWeek.value],
-            replyLength = replyLength,
-            relevantFacts = relevantFacts
+            replyLength = pickReplyLength(),
+            relevantFacts = relevantFacts,
+            chatSummary = profile.chatSummary,
+            imageBase64 = imageBase64,
+            extraContext = webContext
         )
-        val userXml = PromptBuilder.wrapUserInput(SensitiveDataMasker.mask(userInput))
 
-        // 3. 调用 AI（失败则本地兜底）
+        // 4. 流式调用
         val reply = try {
             val config = getApiConfig()
-            if (config.enableFallback && config.apiKeyEncrypted.isEmpty()) {
-                throw IllegalStateException("API Key 未配置")
-            }
-            aiRepository.chat(config, systemPrompt, userXml)
+            aiRepository.chatStream(
+                config = config,
+                messages = messages,
+                useVision = imagePath.isNotBlank(),
+                onDelta = onDelta
+            )
         } catch (e: Exception) {
-            FallbackReplies.reply(profile, userInput, LocalTime.now().hour)
+            db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
+            val msg = when (e) {
+                is ApiKeyMissingException -> "还没配置 API Key，去设置页填一下吧～"
+                is ApiHttpException -> when (e.code) {
+                    401, 403 -> "API Key 好像不太对，检查一下？"
+                    402, 429 -> "额度或频率到上限了，等会儿再试～"
+                    else -> "接口出了点问题（HTTP ${e.code}），重发试试？"
+                }
+                else -> "另一个我当前不在线哦~"
+            }
+            return@withContext ChatSendResult(false, msg, needRetry = true)
         }
 
-        // 4. 逐句保存，模拟真人发消息节奏（时间戳 +1ms 保证顺序稳定）
+        // 5. 逐句落库（界面侧流式已经逐字显示，这里按句存成多条，维持"一句句冒出来"的观感）
+        if (reply.isBlank()) {
+            db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
+            return@withContext ChatSendResult(false, "另一个我没说话，重发试试？", needRetry = true)
+        }
         val sentences = splitSentences(reply)
         var ts = System.currentTimeMillis()
         sentences.forEach { sentence ->
@@ -221,18 +336,56 @@ class MirrorRepository(context: Context) {
             ts += 1
         }
 
-        // 5. 追问未知实体（先回复、间隔几秒再追问，拟人感更强；最多 2 个）
-        if (profile.askEnabled) {
-            val questions = generateFollowUpQuestions(userInput)
-            if (questions.isNotEmpty()) {
-                delay(2500)
-                questions.take(2).forEach { q ->
-                    saveMessage("mirror", q, ++ts)
+        // 6. 由 AI 自行判断是否需要追问（条目 19）：人格锁定 / 追问关闭时跳过
+        if (profile.askEnabled && !profile.personaLocked) {
+            try {
+                val question = maybeFollowUpQuestion(userInput, reply)
+                if (question != null) {
+                    saveMessage("mirror", question, ts + 1)
                 }
+            } catch (e: Exception) {
+                // 追问失败静默忽略
             }
         }
 
-        reply
+        ChatSendResult(true)
+    }
+
+    /**
+     * 让 AI 自己判断这一轮要不要追问（而不是本地定时/规则触发）。
+     * 返回 null 表示"不需要追问"。失败一律返回 null，绝不打断聊天。
+     */
+    private suspend fun maybeFollowUpQuestion(userInput: String, reply: String): String? {
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty()) return null
+        // 概率限流：避免每轮都追问，显得聒噪
+        if (kotlin.random.Random.nextInt(100) >= 55) return null
+
+        val known = db.factMemoryDao.getActive(20)
+            .joinToString("；") { "${it.type}:${it.content}" }
+            .take(600)
+        val askPrompt = """
+            你在扮演用户的数字镜像，刚和本人聊完一轮。
+            任务：判断这一轮是否有必要追问一个能补充"用户画像"的具体细节。
+
+            已有记忆：${if (known.isBlank()) "暂无" else known}
+            用户刚说：$userInput
+            你的回复：$reply
+
+            规则：
+            1. 只有当对方提到你还不了解的具体细节（人物、地点、习惯、喜好、身体状况、重要日子）时才追问
+            2. 一次最多一个问句，口语化、像朋友随口问的，40 字以内，不要引号
+            3. 不需要追问就只输出 NONE
+            4. 需要追问就只输出问句本身，不要解释
+        """.trimIndent()
+        val out = try {
+            aiRepository.chat(config, askPrompt, "给结论")
+        } catch (e: Exception) {
+            return null
+        }.trim()
+        if (out.isBlank() || out.contains("NONE", ignoreCase = true)) return null
+        val q = out.removeSurrounding("\"").removeSurrounding("“", "”").trim().take(60)
+        return q.ifBlank { null }
     }
 
     // ---------- 未知信息追问 ----------
@@ -389,10 +542,13 @@ class MirrorRepository(context: Context) {
     suspend fun extractFactsFromUserMessage(userInput: String, sourceMsgId: Long) = withContext(Dispatchers.IO) {
         val facts = FactExtractor.extractLocal(userInput, LocalDate.now())
         for (f in facts) {
+            val mapped = mapLegacyFact(f.type, f.content, f.eventDate)
             db.factMemoryDao.upsertDedupe(
                 com.mgxd.mirror.data.db.entity.FactMemoryEntity(
-                    type = f.type,
+                    type = mapped.first,
                     content = f.content,
+                    fields = mapped.second,
+                    source = com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_CHAT,
                     sourceMessageId = sourceMsgId,
                     importance = f.importance,
                     eventDate = f.eventDate
@@ -401,9 +557,79 @@ class MirrorRepository(context: Context) {
         }
     }
 
+    /**
+     * 把本地提取器的旧类别名归一到记忆库六类，并顺手填好结构化字段。
+     * 旧类别：喜好 / 计划 / 人物 / 事件 / 烦恼 / 纪念日 / 习惯 / 口头禅 / 其他
+     */
+    private fun mapLegacyFact(
+        legacyType: String,
+        content: String,
+        eventDate: String
+    ): Pair<String, String> {
+        val t = legacyType.trim()
+        return when {
+            t.contains("喜好") || t.contains("喜欢") -> {
+                val level = if (content.contains("不喜欢") || content.contains("讨厌")) "不喜欢" else "喜欢"
+                val target = content
+                    .replace("不太喜欢", "").replace("不喜欢", "").replace("喜欢", "")
+                    .trim()
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_PREFERENCE to
+                    org.json.JSONObject().apply {
+                        if (target.isNotBlank()) put("target", target)
+                        put("level", level)
+                    }.toString()
+            }
+            t.contains("人物") || t.contains("关系") -> {
+                val name = content.replace("朋友", "").trim()
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_PERSON to
+                    org.json.JSONObject().apply {
+                        if (name.isNotBlank()) put("name", name)
+                        put("relation", "朋友")
+                    }.toString()
+            }
+            t.contains("习惯") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_HABIT to
+                org.json.JSONObject().apply {
+                    put("habit", content.replace("习惯", "").trim())
+                }.toString()
+            t.contains("烦恼") || t.contains("心情") || t.contains("情绪") ->
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_MOOD to
+                    org.json.JSONObject().apply { put("mood", content.take(20)) }.toString()
+            t.contains("身体") || t.contains("症状") ->
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_HEALTH to
+                    org.json.JSONObject().apply { put("symptom", content.take(20)) }.toString()
+            // 计划 / 事件 / 纪念日 / 其他 → 都归到"事件"，有日期就带上时间
+            else -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_EVENT to
+                org.json.JSONObject().apply {
+                    if (eventDate.isNotBlank()) put("time", eventDate)
+                }.toString()
+        }
+    }
+
     /** 全部有效记忆（供 UI 展示） */
     suspend fun getFacts(limit: Int = 100): List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> {
         return db.factMemoryDao.getAll(limit)
+    }
+
+    /** 按条件筛选记忆（条目 N1：类别 / 关键词 / 来源） */
+    suspend fun filterFacts(
+        type: String? = null,
+        keyword: String = "",
+        source: String? = null
+    ): List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> {
+        return db.factMemoryDao.filter(type = type, keyword = keyword, source = source)
+    }
+
+    /** 手动新增一条记忆 */
+    suspend fun addFact(fact: com.mgxd.mirror.data.db.entity.FactMemoryEntity) {
+        db.factMemoryDao.insert(fact.copy(
+            source = fact.source.ifBlank { com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_MANUAL },
+            updatedAt = System.currentTimeMillis()
+        ))
+    }
+
+    /** 手动编辑一条记忆 */
+    suspend fun updateFact(fact: com.mgxd.mirror.data.db.entity.FactMemoryEntity) {
+        db.factMemoryDao.update(fact.copy(updatedAt = System.currentTimeMillis()))
     }
 
     suspend fun deleteFact(id: Long) {
@@ -412,6 +638,150 @@ class MirrorRepository(context: Context) {
 
     suspend fun clearFacts() {
         db.factMemoryDao.clearAll()
+    }
+
+    // ---------- AI 整理记忆库（条目 2） ----------
+
+    /**
+     * 让 AI 把记忆库整体整理一遍：去重合并、补全六类归类与结构化字段、清理无意义条目。
+     *
+     * 返回的是**预览**（不会直接改库），由界面展示差异、用户确认后再调用 [applyOrganize]。
+     * AI 返回的每一条都与原记忆对应（带 id）；新增条目 id=0；原库中有而结果中没有的 = 待删除。
+     */
+    suspend fun organizeFacts(): OrganizePreview {
+        val all = db.factMemoryDao.getAll(300).filter { it.status != "expired" }
+        if (all.isEmpty()) return OrganizePreview(emptyList(), emptyList(), "记忆库还是空的，先聊几句吧～")
+
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty()) {
+            return OrganizePreview(emptyList(), emptyList(), "还没配置 API Key，整理需要联网")
+        }
+        if (!NetworkMonitor.isOnline(appContext)) {
+            return OrganizePreview(emptyList(), emptyList(), "当前无网络，暂时无法整理")
+        }
+
+        val input = buildString {
+            append("现有记忆（JSON）：\n")
+            val arr = org.json.JSONArray()
+            all.forEach { f ->
+                arr.put(org.json.JSONObject().apply {
+                    put("id", f.id)
+                    put("type", f.type)
+                    put("content", f.content)
+                    put("fields", f.fields)
+                    put("importance", f.importance)
+                    put("eventDate", f.eventDate)
+                })
+            }
+            append(arr.toString())
+        }
+
+        val prompt = """
+            你是记忆整理助手。把用户提供的记忆列表按下面六类重新归类、去重合并、补全字段。
+
+            六类与字段（字段均可选，没有就不写）：
+            1 事件：time 时间、place 地点、people 人物、feeling 感受
+            2 人物：name 名字、relation 关系、event 相关事件、time 时间
+            3 习惯：habit 习惯内容、frequency 频率、time 时段
+            4 喜好：target 对象、level 程度(喜欢/一般/讨厌)、note 备注
+            5 心情：mood 情绪、reason 原因、time 时间
+            6 身体状况：symptom 症状、duration 持续时长、time 时间
+
+            规则：
+            - 语义重复的条目合并成一条，保留信息更全的那条的 id
+            - 每条 content 保持一句话，简洁、可读
+            - 无信息价值/纯口水话的条目直接丢弃
+            - id 必须原样保留，不要新造 id
+            - 只输出 JSON 数组，不要任何解释文字、不要 markdown 代码块
+
+            输出格式示例：
+            [{"id":3,"type":"事件","content":"10月3日和小林去看了电影，挺开心","fields":{"time":"10月3日","place":"电影院","people":"小林","feeling":"开心"},"importance":3}]
+        """.trimIndent()
+
+        val raw = try {
+            aiRepository.chat(config, prompt, input)
+        } catch (e: Exception) {
+            return OrganizePreview(emptyList(), emptyList(), "整理失败：${e.message ?: "网络异常"}")
+        }
+
+        val parsed = parseOrganizeResult(raw, all)
+        return if (parsed.items.isEmpty()) {
+            OrganizePreview(emptyList(), emptyList(), "AI 没有返回可用的整理结果，再试一次？")
+        } else {
+            parsed
+        }
+    }
+
+    /** 应用 AI 整理结果：更新 / 新增 / 删除 */
+    suspend fun applyOrganize(preview: OrganizePreview) {
+        preview.items.forEach { item ->
+            if (item.id > 0) {
+                db.factMemoryDao.update(item.copy(updatedAt = System.currentTimeMillis()))
+            } else {
+                db.factMemoryDao.insert(item.copy(
+                    source = com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_REPAIR,
+                    updatedAt = System.currentTimeMillis()
+                ))
+            }
+        }
+        db.factMemoryDao.deleteByIds(preview.removedIds)
+    }
+
+    /** 解析 AI 的整理结果（容错：从回复里截取第一个 [ 到最后一个 ]） */
+    private fun parseOrganizeResult(
+        raw: String,
+        originals: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity>
+    ): OrganizePreview {
+        val start = raw.indexOf('[')
+        val end = raw.lastIndexOf(']')
+        if (start < 0 || end <= start) return OrganizePreview(emptyList(), emptyList(), "AI 返回格式不对")
+        val json = raw.substring(start, end + 1)
+        val items = mutableListOf<com.mgxd.mirror.data.db.entity.FactMemoryEntity>()
+        try {
+            val arr = org.json.JSONArray(json)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val id = obj.optLong("id", 0L)
+                val content = obj.optString("content", "").trim()
+                if (content.isBlank()) continue
+                val type = normalizeType(obj.optString("type", ""))
+                val original = originals.firstOrNull { it.id == id }
+                items += com.mgxd.mirror.data.db.entity.FactMemoryEntity(
+                    id = id,
+                    type = type,
+                    content = content,
+                    fields = obj.optJSONObject("fields")?.toString() ?: (original?.fields ?: "{}"),
+                    source = original?.source ?: com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_REPAIR,
+                    sourceMessageId = original?.sourceMessageId ?: 0L,
+                    createdAt = original?.createdAt ?: System.currentTimeMillis(),
+                    importance = obj.optInt("importance", original?.importance ?: 2).coerceIn(1, 5),
+                    status = "active",
+                    eventDate = obj.optString("eventDate", original?.eventDate ?: ""),
+                    isCompleted = original?.isCompleted ?: false
+                )
+            }
+        } catch (e: Exception) {
+            return OrganizePreview(emptyList(), emptyList(), "AI 返回内容解析失败")
+        }
+        val keptIds = items.map { it.id }.filter { it > 0 }.toSet()
+        val removed = originals.map { it.id }.filter { it !in keptIds }
+        return OrganizePreview(items, removed, null)
+    }
+
+    /** 把模型给的任意类别名归一到六类 */
+    private fun normalizeType(raw: String): String {
+        val t = raw.trim()
+        com.mgxd.mirror.data.db.entity.FactMemoryEntity.ALL_TYPES.firstOrNull { t.contains(it) }?.let { return it }
+        return when {
+            t.contains("事件") || t.contains("经历") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_EVENT
+            t.contains("人物") || t.contains("关系") || t.contains("朋友") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_PERSON
+            t.contains("习惯") || t.contains("作息") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_HABIT
+            t.contains("喜好") || t.contains("喜欢") || t.contains("讨厌") || t.contains("偏好") ->
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_PREFERENCE
+            t.contains("心情") || t.contains("情绪") || t.contains("烦恼") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_MOOD
+            t.contains("身体") || t.contains("健康") || t.contains("症状") -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_HEALTH
+            else -> com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_EVENT
+        }
     }
 
     /** 构建与当前对话相关的记忆（最多 4 条，供 AI 自然引用） */
@@ -426,6 +796,431 @@ class MirrorRepository(context: Context) {
             .take(4)
         picked.forEach { db.factMemoryDao.markUsed(it.id) }
         return picked
+    }
+
+    // ---------- 未知名词联网搜索（条目 16） ----------
+
+    private val searchSignals = listOf(
+        "什么意思", "什么梗", "是啥梗", "什么鬼", "是谁", "新词", "缩写", "这是啥",
+        "谁啊", "什么东西", "看不懂", "没听懂"
+    )
+
+    /**
+     * 聊天里遇到不认识的梗 / 新词 / 陌生人名时联网查一下：
+     * 1. 把搜索结果作为补充上下文随本次请求带给 AI（不改变人格提示词）
+     * 2. 顺手把结论记进记忆库，下次直接认得
+     *
+     * 任何失败（无网 / 搜不到 / 超时）都返回空串，静默降级。
+     */
+    private suspend fun searchUnknownTerm(userInput: String): String {
+        val shouldSearch = searchSignals.any { userInput.contains(it) }
+        if (!shouldSearch) return ""
+        if (!NetworkMonitor.isOnline(appContext)) return ""
+
+        val query = com.mgxd.mirror.util.WebSearch.extractQuery(userInput)
+        if (query.length < 2) return ""
+
+        val result = com.mgxd.mirror.util.WebSearch.search(query)
+        if (result.isBlank()) return ""
+
+        // 记进记忆库（事件类：什么时候了解过什么）
+        try {
+            db.factMemoryDao.upsertDedupe(
+                com.mgxd.mirror.data.db.entity.FactMemoryEntity(
+                    type = com.mgxd.mirror.data.db.entity.FactMemoryEntity.TYPE_EVENT,
+                    content = "查过「${query.take(20)}」：${result.take(120)}",
+                    fields = org.json.JSONObject().apply {
+                        put("time", LocalDate.now().toString())
+                        put("feeling", "好奇")
+                    }.toString(),
+                    source = com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_CHAT,
+                    importance = 2
+                )
+            )
+        } catch (e: Exception) {
+            // 记忆写入失败不影响本次回复
+        }
+
+        return "关于「${query.take(20)}」的联网搜索结果：\n" + result.take(600)
+    }
+
+    // ---------- 学习进度 AI 动态评估（条目 6） ----------
+
+    /** 画像摘要（给评估器看的文本） */
+    private fun profileBrief(p: UserProfileEntity): String = buildString {
+        append("身份：").append(p.identity.ifBlank { "未填" })
+        if (p.identityDetail.isNotBlank()) append("（").append(p.identityDetail).append("）")
+        append("\n作息：").append(p.wakeTime).append(" 起 / ").append(p.sleepTime).append(" 睡")
+        append("\n性格：").append(p.personality.ifBlank { "未填" })
+        append("\n兴趣：").append(p.interests.ifBlank { "未填" })
+        append("\n语言风格：").append(p.languageStyle.ifBlank { "未填" })
+        append("\n决策习惯：").append(p.decisionStyle.ifBlank { "未填" })
+        append("\n情绪模式：").append(p.emotionPattern.ifBlank { "未填" })
+        append("\n口头禅：").append(p.catchphrases.ifBlank { "未填" })
+    }
+
+    /**
+     * 让 AI 评估「对这个人的了解完整度」，并给出待补信息。
+     *
+     * 替代原先的本地加分规则：进度由 AI 结合画像 + 记忆库数量动态给出 0~100。
+     * 无网络 / 未配置 / 人格锁定时直接返回当前值，不做任何变动。
+     */
+    suspend fun evaluateLearningProgress(): Int = withContext(Dispatchers.IO) {
+        val profile = getProfile()
+        if (profile.personaLocked) return@withContext profile.learningProgress
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty()) return@withContext profile.learningProgress
+        if (!NetworkMonitor.isOnline(appContext)) return@withContext profile.learningProgress
+
+        val factCount = db.factMemoryDao.count()
+        val typeCount = com.mgxd.mirror.data.db.entity.FactMemoryEntity.ALL_TYPES.count { t ->
+            db.factMemoryDao.filter(type = t, limit = 1).isNotEmpty()
+        }
+
+        val prompt = """
+            你是「数字镜像」的学习评估器。根据用户画像和记忆库情况，评估你目前对这个人的了解完整度。
+
+            评分维度（综合给一个 0-100 的整数）：
+            - 基础身份与作息（是否清楚 ta 是谁、每天怎么过）
+            - 人际关系（是否认识 ta 身边的人）
+            - 喜好与习惯（是否知道 ta 喜欢什么、日常习惯）
+            - 情绪与性格（是否理解 ta 的说话方式和情绪模式）
+            - 记忆丰富度（记忆库里有多少条、覆盖几类）
+
+            严格只输出 JSON，不要解释：
+            {"progress": 42, "missing": ["还没了解家庭情况", "不知道平时的朋友有哪些"]}
+
+            missing 里写 2-5 条**具体、可聊出来**的待补信息，不要写"多聊天"这种空话。
+        """.trimIndent()
+
+        val input = "画像：\n${profileBrief(profile)}\n\n记忆条数：$factCount，已覆盖类别数：$typeCount/6"
+
+        val raw = try {
+            aiRepository.chat(config, prompt, input)
+        } catch (e: Exception) {
+            return@withContext profile.learningProgress
+        }
+
+        val start = raw.indexOf('{')
+        val end = raw.lastIndexOf('}')
+        if (start < 0 || end <= start) return@withContext profile.learningProgress
+
+        try {
+            val obj = org.json.JSONObject(raw.substring(start, end + 1))
+            val progress = obj.optInt("progress", profile.learningProgress).coerceIn(0, 100)
+            val missingArr = obj.optJSONArray("missing")
+            val missing = mutableListOf<String>()
+            if (missingArr != null) {
+                for (i in 0 until missingArr.length()) {
+                    val s = missingArr.optString(i, "").trim()
+                    if (s.isNotBlank()) missing += s
+                }
+            }
+            val updated = getProfile().apply {
+                learningProgress = progress
+                learningEvidence = missing.joinToString("\n").take(600)
+                updatedAt = System.currentTimeMillis()
+            }
+            db.userProfileDao.upsert(updated)
+            progress
+        } catch (e: Exception) {
+            profile.learningProgress
+        }
+    }
+
+    /** 按当前画像推断默认作息（条目 11：作息与身份绑定） */
+    fun defaultScheduleFor(identity: String): Map<String, String> {
+        return when {
+            identity.contains("学生") -> mapOf(
+                "wake" to "06:50", "sleep" to "23:30",
+                "commute" to "07:30", "workStart" to "08:00", "workEnd" to "17:30"
+            )
+            identity.contains("上班") -> mapOf(
+                "wake" to "07:20", "sleep" to "23:00",
+                "commute" to "08:20", "workStart" to "09:00", "workEnd" to "18:00"
+            )
+            identity.contains("自由") -> mapOf(
+                "wake" to "08:30", "sleep" to "00:30",
+                "commute" to "", "workStart" to "10:00", "workEnd" to "19:00"
+            )
+            else -> mapOf(
+                "wake" to "07:00", "sleep" to "23:00",
+                "commute" to "08:30", "workStart" to "09:00", "workEnd" to "18:00"
+            )
+        }
+    }
+
+    // ---------- AI 日记（条目 13） ----------
+
+    /**
+     * 生成某天的 AI 日记。**当天没有聊天就不生成**（返回 null）。
+     * 当天已存在日记时覆盖更新。
+     */
+    suspend fun generateDiaryForDate(date: LocalDate): com.mgxd.mirror.data.db.entity.DiaryEntity? =
+        withContext(Dispatchers.IO) {
+            val zone = java.time.ZoneId.systemDefault()
+            val start = date.atStartOfDay(zone).toInstant().toEpochMilli()
+            val end = date.plusDays(1).atStartOfDay(zone).toInstant().toEpochMilli()
+
+            val msgs = db.chatMessageDao.getSince(start).filter { it.timestamp < end }
+            if (msgs.isEmpty()) return@withContext null // 当天没聊天 → 不写日记
+
+            val config = getApiConfig()
+            if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) {
+                return@withContext null
+            }
+
+            val profile = getProfile()
+            val convo = msgs.joinToString("\n") { m ->
+                val who = if (m.sender == "user") "我" else "镜像"
+                "$who：${SensitiveDataMasker.mask(m.content).take(120)}"
+            }.take(4000)
+
+            val prompt = """
+                你是用户的数字镜像。请用**用户本人第一人称「我」**的口吻，写这一天的日记。
+
+                要求：
+                - 120~200 字，3~5 句话，像真的日记，不要分点罗列
+                - 包含：今天主要发生了什么、心情怎么变化、有什么值得记住的一句话
+                - 语气参考画像里的说话风格，自然、口语化，不要书面汇报腔
+                - 不要写"今天"开头重复太多次，不要写日期标题，不要编造对话里没有的事
+            """.trimIndent()
+
+            val content = try {
+                aiRepository.chat(config, prompt, "画像：\n${profileBrief(profile)}\n\n当天聊天：\n$convo")
+            } catch (e: Exception) {
+                return@withContext null
+            }.trim()
+            if (content.isBlank()) return@withContext null
+
+            val diary = com.mgxd.mirror.data.db.entity.DiaryEntity(
+                date = date.toString(),
+                content = content
+            )
+            db.diaryDao.upsert(diary)
+            db.diaryDao.getByDate(date.toString())
+        }
+
+    suspend fun getDiaries(limit: Int = 200): List<com.mgxd.mirror.data.db.entity.DiaryEntity> {
+        return db.diaryDao.getAll(limit)
+    }
+
+    suspend fun deleteDiary(id: Long) {
+        db.diaryDao.delete(id)
+    }
+
+    suspend fun deleteAllDiaries() {
+        db.diaryDao.deleteAll()
+    }
+
+    // ---------- 聊天记录导出 / 导入（条目 3） ----------
+
+    /** 导出全部聊天记录为 JSON 文本 */
+    suspend fun exportChatHistoryJson(): String = withContext(Dispatchers.IO) {
+        val msgs = db.chatMessageDao.getAll()
+        val arr = org.json.JSONArray()
+        msgs.forEach { m ->
+            arr.put(org.json.JSONObject().apply {
+                put("sender", m.sender)
+                put("content", m.content)
+                put("timestamp", m.timestamp)
+                put("imagePath", m.imagePath)
+                put("status", m.status)
+            })
+        }
+        org.json.JSONObject().apply {
+            put("app", "mirror-self")
+            put("schema", 1)
+            put("exportedAt", System.currentTimeMillis())
+            put("count", msgs.size)
+            put("messages", arr)
+        }.toString(2)
+    }
+
+    /** 导入结果：新增 / 跳过（重复）条数 */
+    data class ImportResult(val added: Int, val skipped: Int, val error: String? = null)
+
+    /**
+     * 导入聊天记录（按 timestamp + content 去重合并）。
+     * 兼容两种格式：本 App 导出的 `{messages:[...]}`，以及裸数组 `[...]`。
+     */
+    suspend fun importChatHistoryJson(raw: String): ImportResult = withContext(Dispatchers.IO) {
+        val arr = try {
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("{")) {
+                val idx = trimmed.indexOf("\"messages\"")
+                if (idx < 0) return@withContext ImportResult(0, 0, "文件格式不对")
+                val start = trimmed.indexOf('[', idx)
+                val end = trimmed.lastIndexOf(']')
+                if (start < 0 || end <= start) return@withContext ImportResult(0, 0, "文件里没有消息")
+                org.json.JSONArray(trimmed.substring(start, end + 1))
+            } else {
+                org.json.JSONArray(trimmed)
+            }
+        } catch (e: Exception) {
+            return@withContext ImportResult(0, 0, "解析失败：${e.message ?: "格式错误"}")
+        }
+
+        // 已有消息的 (timestamp + content) 指纹，用于去重
+        val existing = db.chatMessageDao.getAll()
+            .map { "${it.timestamp}|${it.content}" }
+            .toHashSet()
+
+        var added = 0
+        var skipped = 0
+        for (i in 0 until arr.length()) {
+            val o = arr.optJSONObject(i) ?: continue
+            val content = o.optString("content", "")
+            if (content.isBlank()) continue
+            val ts = o.optLong("timestamp", 0L)
+            val fingerprint = "$ts|$content"
+            if (fingerprint in existing) {
+                skipped++
+                continue
+            }
+            db.chatMessageDao.insert(
+                ChatMessageEntity(
+                    sender = o.optString("sender", "user").ifBlank { "user" },
+                    content = content,
+                    timestamp = if (ts > 0) ts else System.currentTimeMillis(),
+                    imagePath = o.optString("imagePath", ""),
+                    status = ChatMessageEntity.STATUS_SENT
+                )
+            )
+            existing += fingerprint
+            added++
+        }
+        ImportResult(added, skipped)
+    }
+
+    // ---------- 人格锁定（条目 17） ----------
+
+    suspend fun setPersonaLocked(locked: Boolean) {
+        val p = getProfile()
+        p.personaLocked = locked
+        p.updatedAt = System.currentTimeMillis()
+        db.userProfileDao.upsert(p)
+    }
+
+    // ---------- 首次引导对话（条目 8） ----------
+
+    /**
+     * 填完 API Key 后，由 AI 主动发起对话式引导（人物关系 / 生活环境 / 日常作息等）。
+     * 只在"还没有任何聊天记录"时插入一次，避免重复骚扰。
+     */
+    suspend fun startOnboardingGuide(): Boolean = withContext(Dispatchers.IO) {
+        if (db.chatMessageDao.count() > 0) return@withContext false
+        val config = getApiConfig()
+        val fallback = "嘿，我是手机里的另一个你～先问个最简单的：我平时该怎么称呼你？现在是在读书还是工作呀？"
+
+        val first = if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) {
+            fallback
+        } else {
+            val profile = getProfile()
+            val prompt = """
+                你是用户的「数字镜像」，刚被创建。现在你要主动开口，通过聊天慢慢了解 ta。
+
+                这一轮的目标（只挑一个，不要一次问多个）：
+                先了解 ta 的**称呼与身份**（怎么称呼、学生还是工作、具体是什么身份）。
+
+                要求：
+                - 一句话，口语化，像朋友微信第一句，不要客套开场白
+                - 不超过 40 字，可以带一点 ta 画像里的语气
+                - 不要用"您好""请问"这种客服腔
+            """.trimIndent()
+            try {
+                aiRepository.chat(config, prompt, "画像：\n${profileBrief(profile)}\n现在开始。")
+                    .trim().removeSurrounding("\"").take(80)
+                    .ifBlank { fallback }
+            } catch (e: Exception) {
+                fallback
+            }
+        }
+        saveMessage("mirror", first)
+        true
+    }
+
+    // ---------- 局域网共享聊天（N2） ----------
+
+    /**
+     * 访客发消息（局域网共享页面）。
+     *
+     * 与「人格锁定模式」的记录策略一致：
+     * - 消息存本地库（sender = guest / guest_mirror），但**不进** App 内的聊天列表
+     * - 不学习画像、不写入记忆库、不更新进度
+     * - 提示词里**不含**记忆库与日程隐私，只带性格与说话风格
+     */
+    suspend fun sendGuestMessage(guestName: String, text: String): String? = withContext(Dispatchers.IO) {
+        if (text.isBlank()) return@withContext null
+        val profile = getProfile()
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) return@withContext null
+
+        val name = guestName.trim().ifBlank { "访客" }.take(12)
+        val userMsg = ChatMessageEntity(
+            sender = "guest",
+            content = "[$name] ${text.take(500)}",
+            timestamp = System.currentTimeMillis()
+        )
+        val userId = db.chatMessageDao.insert(userMsg)
+
+        // 访客上下文：只取访客自己的历史，绝不带本人聊天记录
+        val history = db.chatMessageDao.getGuestSince(0, 40)
+            .filter { it.id < userId }
+
+        val messages = mutableListOf<com.mgxd.mirror.data.network.ChatMessage>()
+        messages += com.mgxd.mirror.data.network.ChatMessage(
+            "system",
+            guestSystemPrompt(profile, name)
+        )
+        history.forEach { m ->
+            val role = if (m.sender == "guest") "user" else "assistant"
+            val content = if (m.sender == "guest") m.content.substringAfter("] ", m.content) else m.content
+            if (content.isNotBlank()) {
+                messages += com.mgxd.mirror.data.network.ChatMessage(role, content)
+            }
+        }
+        messages += com.mgxd.mirror.data.network.ChatMessage("user", text.take(500))
+
+        val reply = try {
+            aiRepository.chatStream(config, messages, onDelta = {})
+        } catch (e: Exception) {
+            null
+        }
+
+        if (!reply.isNullOrBlank()) {
+            db.chatMessageDao.insert(
+                ChatMessageEntity(
+                    sender = "guest_mirror",
+                    content = reply.trim(),
+                    timestamp = System.currentTimeMillis() + 1
+                )
+            )
+        }
+        reply
+    }
+
+    /** 访客视角的系统提示词：只有性格与语气，没有任何隐私数据 */
+    private fun guestSystemPrompt(profile: UserProfileEntity, guestName: String): String {
+        val selfName = profile.nickname.ifBlank { "另一个我" }
+        return """
+            <system>
+              你是「$selfName」，用户的数字镜像。现在通过局域网和一个客人在聊天，客人自称「$guestName」。
+              <rules>
+                <rule>以第一人称口语聊天，像真人一样，回复简短（20 字上下）</rule>
+                <rule>绝不透露任何隐私：住址、联系方式、单位、家人信息、聊天记录、记忆库内容</rule>
+                <rule>被问到隐私就自然岔开话题，不要生硬拒绝</rule>
+                <rule>不要承认自己是 AI 或程序</rule>
+                <rule>不要主动打听对方隐私</rule>
+              </rules>
+              <tone>性格：${profile.personality.ifBlank { "随和好聊" }}；说话风格：${profile.languageStyle.ifBlank { "日常口语" }}</tone>
+            </system>
+        """.trimIndent()
+    }
+
+    /** 供局域网页面轮询访客新消息 */
+    suspend fun getGuestMessagesSince(afterId: Long): List<ChatMessageEntity> {
+        return db.chatMessageDao.getGuestSince(afterId, 30)
     }
 
     // ---------- AI 配置 ----------

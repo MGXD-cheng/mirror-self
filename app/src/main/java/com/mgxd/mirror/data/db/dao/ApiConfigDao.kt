@@ -21,6 +21,7 @@ class ApiConfigDao(private val helper: SQLiteOpenHelper) {
                     baseUrl = getStringOr(c, "baseUrl", "https://api.deepseek.com/v1/chat/completions"),
                     apiKeyEncrypted = getStringOr(c, "apiKeyEncrypted"),
                     model = getStringOr(c, "model", "deepseek-chat"),
+                    visionModel = getStringOr(c, "visionModel", "deepseek-flash"),
                     maxTokens = c.getInt(c.getColumnIndexOrThrow("maxTokens")),
                     temperature = c.getFloat(c.getColumnIndexOrThrow("temperature")),
                     enableFallback = c.getInt(c.getColumnIndexOrThrow("enableFallback")) == 1,
@@ -38,6 +39,7 @@ class ApiConfigDao(private val helper: SQLiteOpenHelper) {
             put("baseUrl", config.baseUrl)
             put("apiKeyEncrypted", config.apiKeyEncrypted)
             put("model", config.model)
+            put("visionModel", config.visionModel)
             put("maxTokens", config.maxTokens)
             put("temperature", config.temperature)
             put("enableFallback", if (config.enableFallback) 1 else 0)

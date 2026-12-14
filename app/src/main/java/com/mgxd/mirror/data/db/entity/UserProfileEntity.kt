@@ -9,6 +9,7 @@ data class UserProfileEntity(
 
     // ---- 基础身份 ----
     var identity: String = "",          // 学生 / 上班族 / 自由职业 / 其他
+    var identityDetail: String = "",    // 具体职务/身份细节，如"高三学生""后端工程师"
     var nickname: String = "",          // 用户对"自己"的称呼
 
     // ---- 作息 ----
@@ -43,7 +44,12 @@ data class UserProfileEntity(
     var askEnabled: Boolean = true,
 
     // ---- 学习状态 ----
-    var learningProgress: Int = 0,      // 0-100
+    var learningProgress: Int = 0,      // 0-100（由 AI 动态评估）
+    var learningEvidence: String = "",  // AI 给出的缺失项/评估依据（换行分隔，供任务卡展示）
+    var personaLocked: Boolean = false, // 人格锁定：开启后不学习、不写记忆库、不更新画像
+    var lockPin: String = "",           // 隐私锁 PIN（用于删除/重置的二次校验，空=未设置）
+    var speechCorrections: String = "[]", // 口吻纠正记录（JSON 数组：["别用啦","太正式了"]）
+    var chatSummary: String = "",       // 早期对话的滚动摘要（超出上下文窗口时使用）
     var onboardingDone: Boolean = false,
 
     var updatedAt: Long = System.currentTimeMillis()

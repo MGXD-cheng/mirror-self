@@ -8,10 +8,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
+import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -29,6 +33,8 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.mgxd.mirror.data.db.entity.UserProfileEntity
 import com.mgxd.mirror.ui.MainViewModel
+import com.mgxd.mirror.ui.screens.diary.DiaryScreen
+import com.mgxd.mirror.ui.screens.memory.MemoryScreen
 
 /**
  * 画像界面：展示"数字镜像"当前学习到的用户画像，并支持手动编辑校正。
@@ -39,6 +45,19 @@ fun ProfileScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var editing by remember { mutableStateOf(false) }
     // 草稿：进入编辑时从当前画像拷贝，避免直接污染已保存数据
     var draft by remember { mutableStateOf(UserProfileEntity()) }
+    // 记忆库全屏子页
+    var showMemory by remember { mutableStateOf(false) }
+    // AI 日记全屏子页
+    var showDiary by remember { mutableStateOf(false) }
+
+    if (showMemory) {
+        MemoryScreen(viewModel = viewModel, onBack = { showMemory = false })
+        return
+    }
+    if (showDiary) {
+        DiaryScreen(viewModel = viewModel, onBack = { showDiary = false })
+        return
+    }
 
     Column(
         modifier = modifier
@@ -98,6 +117,14 @@ fun ProfileScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     )
                 }
             }
+
+            Spacer(Modifier.height(12.dp))
+
+            // 提升学习进度任务卡（条目 7）：展示 AI 指出的缺失信息
+            LearningTaskCard(
+                progress = it.learningProgress,
+                evidence = it.learningEvidence
+            )
 
             Spacer(Modifier.height(12.dp))
 
@@ -167,39 +194,17 @@ fun ProfileScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     }
                 }
 
-                // 我记得的事（细节记忆）
+                // 记忆库入口（条目 2 / 20 / N1）：完整管理在独立页面
                 Spacer(Modifier.height(12.dp))
-                Text(
-                    text = "我记得的事",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = "你提过的小事，我会在聊天里自然提起（可删除，仅存本地）",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 2.dp)
-                )
-                Spacer(Modifier.height(4.dp))
                 val facts by viewModel.facts.collectAsStateWithLifecycle()
                 androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.loadFacts() }
-                if (facts.isEmpty()) {
-                    Text(
-                        text = "还没记住什么，多聊两句我就记住了～",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 8.dp)
-                    )
-                } else {
-                    facts.take(20).forEach { f ->
-                        FactCard(
-                            type = f.type,
-                            content = f.content,
-                            importance = f.importance,
-                            onDelete = { viewModel.deleteFact(f.id) }
-                        )
-                    }
-                }
+                MemoryEntryCard(count = facts.size, onClick = { showMemory = true })
+                Spacer(Modifier.height(8.dp))
+                SimpleEntryCard(
+                    title = "AI 日记",
+                    subtitle = "按天记录聊过的事，只有当天有聊天才会写",
+                    onClick = { showDiary = true }
+                )
             }
         }
     }
@@ -218,37 +223,115 @@ private fun EditableField(label: String, value: String, onChange: (String) -> Un
     )
 }
 
-/** 单条细节记忆卡片：类型标签 + 内容 + 重要度 + 删除 */
+/**
+ * 提升学习进度任务卡（条目 7）。
+ * 展示 AI 评估出的缺失信息，用户去聊天里回答这些，进度就会上涨。
+ */
 @Composable
-private fun FactCard(
-    type: String,
-    content: String,
-    importance: Int,
-    onDelete: () -> Unit
-) {
-    Card(
-        modifier = Modifier
-            .fillMaxWidth()
-            .padding(vertical = 4.dp)
-    ) {
+private fun LearningTaskCard(progress: Int, evidence: String) {
+    val items = evidence.split('\n', '；', ';')
+        .map { it.trim() }
+        .filter { it.isNotBlank() }
+    Card(modifier = Modifier.fillMaxWidth()) {
+        Column(modifier = Modifier.padding(16.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("提升学习进度", fontWeight = FontWeight.Medium)
+                Text(
+                    text = if (progress >= 100) "已学满" else "${progress}% → 100%",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.primary
+                )
+            }
+            Spacer(Modifier.height(6.dp))
+            if (items.isEmpty()) {
+                Text(
+                    text = if (progress >= 80)
+                        "画像已经很完整了。可以开启「人格锁定」固定现在的样子。"
+                    else
+                        "还没有具体待补项。多聊聊你身边的人、日常和习惯，我就能学得更准。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            } else {
+                Text(
+                    text = "还差这些信息，随便聊聊就补上了：",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                items.take(6).forEach { item ->
+                    Row(
+                        modifier = Modifier.padding(top = 4.dp),
+                        verticalAlignment = Alignment.Top
+                    ) {
+                        Text(
+                            text = "·",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        Spacer(Modifier.size(4.dp))
+                        Text(text = item, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/** 通用入口卡（日记等） */
+@Composable
+private fun SimpleEntryCard(title: String, subtitle: String, onClick: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(12.dp),
+                .padding(16.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "$type · 重要度${"★".repeat(importance.coerceIn(1, 5))}",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.primary
-                )
+                Text(title, fontWeight = FontWeight.Medium)
                 Spacer(Modifier.height(2.dp))
-                Text(text = content, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-            TextButton(onClick = onDelete) {
-                Text("删除", color = MaterialTheme.colorScheme.error)
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = null
+            )
+        }
+    }
+}
+
+/** 记忆库入口卡 */
+@Composable
+private fun MemoryEntryCard(count: Int, onClick: () -> Unit) {
+    Card(modifier = Modifier.fillMaxWidth(), onClick = onClick) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text("记忆库", fontWeight = FontWeight.Medium)
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = if (count == 0) "还没记住什么，多聊两句我就记住了～"
+                    else "已记住 $count 条 · 可编辑 / 筛选 / 一键 AI 整理",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
+            Icon(
+                Icons.AutoMirrored.Filled.KeyboardArrowRight,
+                contentDescription = "进入记忆库"
+            )
         }
     }
 }

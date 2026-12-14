@@ -3,6 +3,7 @@ package com.mgxd.mirror.data.db
 import android.content.Context
 import com.mgxd.mirror.data.db.dao.ApiConfigDao
 import com.mgxd.mirror.data.db.dao.ChatMessageDao
+import com.mgxd.mirror.data.db.dao.DiaryDao
 import com.mgxd.mirror.data.db.dao.EntityAskDao
 import com.mgxd.mirror.data.db.dao.FactMemoryDao
 import com.mgxd.mirror.data.db.dao.ScheduleEventDao
@@ -21,6 +22,7 @@ class AppDatabase private constructor(context: Context) {
     val apiConfigDao = ApiConfigDao(helper)
     val factMemoryDao = FactMemoryDao(helper)
     val entityAskDao = EntityAskDao(helper)
+    val diaryDao = DiaryDao(helper)
 
     companion object {
         @Volatile

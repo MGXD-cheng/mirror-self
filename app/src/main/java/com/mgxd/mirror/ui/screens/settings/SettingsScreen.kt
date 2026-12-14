@@ -121,21 +121,16 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
 
         Spacer(Modifier.height(12.dp))
 
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text("本地兜底回复", fontWeight = androidx.compose.ui.text.font.FontWeight.Medium)
-                Text(
-                    "API 失败时用本地模板保证聊天不中断",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Switch(
-                checked = enableFallback,
-                onCheckedChange = { enableFallback = it }
+        // 说明：v2.0 起移除本地兜底回复（无网时统一提示，不伪造回复）
+        Column {
+            Text(
+                "无网时不再伪造回复",
+                fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+            )
+            Text(
+                "接口不通时输入框提示「另一个我当前不在线哦~」，你发的那条会标红，可一键重发",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
 
@@ -249,6 +244,140 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("清空记忆库（不可恢复）")
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // ---- 数据管理 / 隐私（条目 3、15、17） ----
+        Text(
+            text = "数据与隐私",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.height(8.dp))
+
+        Button(
+            onClick = { viewModel.exportChats() },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("导出聊天记录到 Download")
+        }
+
+        Spacer(Modifier.height(6.dp))
+
+        val importLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                try {
+                    val text = context.contentResolver.openInputStream(uri)
+                        ?.bufferedReader()?.use { it.readText() }.orEmpty()
+                    if (text.isBlank()) {
+                        Toast.makeText(context, "文件是空的", Toast.LENGTH_SHORT).show()
+                    } else {
+                        viewModel.importChats(text)
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(context, "读取失败：${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        Button(
+            onClick = { importLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("从文件导入聊天记录")
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // 局域网共享（N2）
+        val lanRunning by viewModel.lanRunning.collectAsStateWithLifecycle()
+        androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.refreshLanState() }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "局域网共享聊天",
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+                Text(
+                    text = "同一 Wi-Fi 下，其他设备用浏览器打开地址就能和「另一个我」聊天（首次需填昵称）",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = lanRunning,
+                onCheckedChange = { viewModel.toggleLanShare(it) }
+            )
+        }
+        if (lanRunning) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "访问地址：" + viewModel.lanAddress(),
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // 人格锁定
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "人格锁定",
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+                Text(
+                    text = "学习进度 ≥ 80% 可开启。开启后不再学习、不写记忆库、不更新画像",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = profile?.personaLocked ?: false,
+                onCheckedChange = { viewModel.setPersonaLocked(it) }
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // 隐私锁 PIN
+        var pinDraft by remember { mutableStateOf("") }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedTextField(
+                value = pinDraft,
+                onValueChange = { pinDraft = it.filter { c -> c.isDigit() }.take(4) },
+                label = { Text(if (profile?.lockPin.isNullOrBlank()) "隐私锁 PIN（4 位，可选）" else "已设置 PIN，留空可清除") },
+                modifier = Modifier.weight(1f),
+                singleLine = true
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = {
+                viewModel.setLockPin(pinDraft)
+                pinDraft = ""
+            }) {
+                Text("保存")
+            }
+        }
+
+        viewModel.dataMessage.collectAsStateWithLifecycle().value?.let { msg ->
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = msg,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.primary
+            )
         }
 
         Spacer(Modifier.height(16.dp))

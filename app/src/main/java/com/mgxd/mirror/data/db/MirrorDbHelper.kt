@@ -27,7 +27,9 @@ class MirrorDbHelper(context: Context) :
     private val migrations: Map<Int, (SQLiteDatabase) -> Unit> = mapOf(
         2 to ::migrateTo2,
         3 to ::migrateTo3,
-        4 to ::migrateTo4
+        4 to ::migrateTo4,
+        5 to ::migrateTo5,
+        6 to ::migrateTo6
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -37,7 +39,7 @@ class MirrorDbHelper(context: Context) :
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
-        // 逐版本接力：如 2 → 4 会依次跑 migrateTo3、migrateTo4
+        // 逐版本接力：如 2 → 5 会依次跑 migrateTo3、migrateTo4、migrateTo5
         // 只加列/加表、不删表，保留用户已有画像与聊天记录
         ((oldVersion + 1)..newVersion).forEach { v ->
             migrations[v]?.let { migrate ->
@@ -78,6 +80,36 @@ class MirrorDbHelper(context: Context) :
     }
 
     /**
+     * V4 → V5：v2.0 大版本结构升级。
+     * - chat_message：发送状态（失败重发）+ 图片路径
+     * - fact_memory：六类结构化字段、来源标记、更新时间
+     * - user_profile：具体职务、学习缺失项、人格锁定、口吻纠正、对话摘要
+     * - api_config：视觉模型名
+     */
+    private fun migrateTo5(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE chat_message ADD COLUMN status TEXT NOT NULL DEFAULT 'sent'")
+        db.execSQL("ALTER TABLE chat_message ADD COLUMN imagePath TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE fact_memory ADD COLUMN fields TEXT NOT NULL DEFAULT '{}'")
+        db.execSQL("ALTER TABLE fact_memory ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'")
+        db.execSQL("ALTER TABLE fact_memory ADD COLUMN updatedAt INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN identityDetail TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN learningEvidence TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN personaLocked INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN speechCorrections TEXT NOT NULL DEFAULT '[]'")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN chatSummary TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN visionModel TEXT NOT NULL DEFAULT 'deepseek-flash'")
+    }
+
+    /**
+     * V5 → V6：AI 日记表 + 隐私锁 PIN（删除保护）。
+     */
+    private fun migrateTo6(db: SQLiteDatabase) {
+        db.execSQL(TABLE_CREATE.getValue("diary_entry"))
+        db.execSQL("CREATE INDEX IF NOT EXISTS idx_diary_date ON diary_entry(date)")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN lockPin TEXT NOT NULL DEFAULT ''")
+    }
+
+    /**
      * 列级自愈：核对每张表的关键列，缺失则补上。
      * 用于修复"代码加列但忘记写迁移"造成的历史遗漏（老用户会报 no such column）。
      * PRAGMA 查询 + ALTER 均为幂等操作，可安全重复执行。
@@ -112,7 +144,7 @@ class MirrorDbHelper(context: Context) :
         private const val TAG = "MirrorDb"
 
         const val DB_NAME = "mirror.db"
-        const val DB_VERSION = 4
+        const val DB_VERSION = 6
 
         /** 全部建表语句（唯一结构描述源，onCreate 与迁移共用）。 */
         private val TABLE_CREATE: Map<String, String> = mapOf(
@@ -121,6 +153,7 @@ class MirrorDbHelper(context: Context) :
                     CREATE TABLE IF NOT EXISTS user_profile (
                         id INTEGER PRIMARY KEY,
                         identity TEXT NOT NULL DEFAULT '',
+                        identityDetail TEXT NOT NULL DEFAULT '',
                         nickname TEXT NOT NULL DEFAULT '',
                         wakeTime TEXT NOT NULL DEFAULT '07:00',
                         sleepTime TEXT NOT NULL DEFAULT '23:00',
@@ -140,6 +173,10 @@ class MirrorDbHelper(context: Context) :
                         activeLevel INTEGER NOT NULL DEFAULT 2,
                         askEnabled INTEGER NOT NULL DEFAULT 1,
                         learningProgress INTEGER NOT NULL DEFAULT 0,
+                        learningEvidence TEXT NOT NULL DEFAULT '',
+                        personaLocked INTEGER NOT NULL DEFAULT 0,
+                        speechCorrections TEXT NOT NULL DEFAULT '[]',
+                        chatSummary TEXT NOT NULL DEFAULT '',
                         onboardingDone INTEGER NOT NULL DEFAULT 0,
                         updatedAt INTEGER NOT NULL DEFAULT 0
                     )
@@ -168,7 +205,9 @@ class MirrorDbHelper(context: Context) :
                         sender TEXT NOT NULL DEFAULT 'user',
                         content TEXT NOT NULL DEFAULT '',
                         timestamp INTEGER NOT NULL DEFAULT 0,
-                        isSensitive INTEGER NOT NULL DEFAULT 0
+                        isSensitive INTEGER NOT NULL DEFAULT 0,
+                        status TEXT NOT NULL DEFAULT 'sent',
+                        imagePath TEXT NOT NULL DEFAULT ''
                     )
                     """.trimIndent(),
             "api_config" to
@@ -178,6 +217,7 @@ class MirrorDbHelper(context: Context) :
                         baseUrl TEXT NOT NULL DEFAULT '',
                         apiKeyEncrypted TEXT NOT NULL DEFAULT '',
                         model TEXT NOT NULL DEFAULT 'deepseek-chat',
+                        visionModel TEXT NOT NULL DEFAULT 'deepseek-flash',
                         maxTokens INTEGER NOT NULL DEFAULT 1024,
                         temperature REAL NOT NULL DEFAULT 0.8,
                         enableFallback INTEGER NOT NULL DEFAULT 1,
@@ -188,10 +228,13 @@ class MirrorDbHelper(context: Context) :
                     """
                     CREATE TABLE IF NOT EXISTS fact_memory (
                         id INTEGER PRIMARY KEY AUTOINCREMENT,
-                        type TEXT NOT NULL DEFAULT '其他',
+                        type TEXT NOT NULL DEFAULT '事件',
                         content TEXT NOT NULL DEFAULT '',
+                        fields TEXT NOT NULL DEFAULT '{}',
+                        source TEXT NOT NULL DEFAULT 'chat',
                         sourceMessageId INTEGER NOT NULL DEFAULT 0,
                         createdAt INTEGER NOT NULL DEFAULT 0,
+                        updatedAt INTEGER NOT NULL DEFAULT 0,
                         lastUsedAt INTEGER NOT NULL DEFAULT 0,
                         importance INTEGER NOT NULL DEFAULT 1,
                         status TEXT NOT NULL DEFAULT 'active',
@@ -208,6 +251,16 @@ class MirrorDbHelper(context: Context) :
                         askedAt INTEGER NOT NULL DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'asked'
                     )
+                    """.trimIndent(),
+            "diary_entry" to
+                    """
+                    CREATE TABLE IF NOT EXISTS diary_entry (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        date TEXT NOT NULL DEFAULT '',
+                        content TEXT NOT NULL DEFAULT '',
+                        createdAt INTEGER NOT NULL DEFAULT 0,
+                        updatedAt INTEGER NOT NULL DEFAULT 0
+                    )
                     """.trimIndent()
         )
 
@@ -215,21 +268,29 @@ class MirrorDbHelper(context: Context) :
         private val INDEX_STATEMENTS: List<String> = listOf(
             "CREATE INDEX IF NOT EXISTS idx_schedule_date ON schedule_event(date)",
             "CREATE INDEX IF NOT EXISTS idx_chat_time ON chat_message(timestamp)",
-            "CREATE INDEX IF NOT EXISTS idx_fact_status ON fact_memory(status)"
+            "CREATE INDEX IF NOT EXISTS idx_fact_status ON fact_memory(status)",
+            "CREATE INDEX IF NOT EXISTS idx_diary_date ON diary_entry(date)"
         )
 
         /**
          * 每张表的关键列及补齐用 DDL（不含列名）。
-         * 供 [ensureColumns] 自愈历史遗漏列：老用户升级时若缺列，跑一次补齐即不再崩。
+         * 供 ensureColumns() 自愈历史遗漏列：老用户升级时若缺列，跑一次补齐即不再崩。
          */
         private val REQUIRED_COLUMNS: Map<String, List<Pair<String, String>>> = mapOf(
             "user_profile" to listOf(
+                "identity" to "TEXT NOT NULL DEFAULT ''",
+                "identityDetail" to "TEXT NOT NULL DEFAULT ''",
                 "hardConstraints" to "TEXT NOT NULL DEFAULT '[]'",
                 "languageStyle" to "TEXT NOT NULL DEFAULT ''",
                 "psychologyProfile" to "TEXT NOT NULL DEFAULT '{}'",
                 "activeLevel" to "INTEGER NOT NULL DEFAULT 2",
                 "askEnabled" to "INTEGER NOT NULL DEFAULT 1",
                 "learningProgress" to "INTEGER NOT NULL DEFAULT 0",
+                "learningEvidence" to "TEXT NOT NULL DEFAULT ''",
+                "personaLocked" to "INTEGER NOT NULL DEFAULT 0",
+                "speechCorrections" to "TEXT NOT NULL DEFAULT '[]'",
+                "chatSummary" to "TEXT NOT NULL DEFAULT ''",
+                "lockPin" to "TEXT NOT NULL DEFAULT ''",
                 "onboardingDone" to "INTEGER NOT NULL DEFAULT 0",
                 "updatedAt" to "INTEGER NOT NULL DEFAULT 0"
             ),
@@ -244,20 +305,26 @@ class MirrorDbHelper(context: Context) :
                 "note" to "TEXT NOT NULL DEFAULT ''"
             ),
             "chat_message" to listOf(
-                "isSensitive" to "INTEGER NOT NULL DEFAULT 0"
+                "isSensitive" to "INTEGER NOT NULL DEFAULT 0",
+                "status" to "TEXT NOT NULL DEFAULT 'sent'",
+                "imagePath" to "TEXT NOT NULL DEFAULT ''"
             ),
             "api_config" to listOf(
                 "model" to "TEXT NOT NULL DEFAULT 'deepseek-chat'",
+                "visionModel" to "TEXT NOT NULL DEFAULT 'deepseek-flash'",
                 "maxTokens" to "INTEGER NOT NULL DEFAULT 1024",
                 "temperature" to "REAL NOT NULL DEFAULT 0.8",
                 "enableFallback" to "INTEGER NOT NULL DEFAULT 1",
                 "timeoutSeconds" to "INTEGER NOT NULL DEFAULT 15"
             ),
             "fact_memory" to listOf(
-                "type" to "TEXT NOT NULL DEFAULT '其他'",
+                "type" to "TEXT NOT NULL DEFAULT '事件'",
                 "content" to "TEXT NOT NULL DEFAULT ''",
+                "fields" to "TEXT NOT NULL DEFAULT '{}'",
+                "source" to "TEXT NOT NULL DEFAULT 'chat'",
                 "sourceMessageId" to "INTEGER NOT NULL DEFAULT 0",
                 "createdAt" to "INTEGER NOT NULL DEFAULT 0",
+                "updatedAt" to "INTEGER NOT NULL DEFAULT 0",
                 "lastUsedAt" to "INTEGER NOT NULL DEFAULT 0",
                 "importance" to "INTEGER NOT NULL DEFAULT 1",
                 "status" to "TEXT NOT NULL DEFAULT 'active'",

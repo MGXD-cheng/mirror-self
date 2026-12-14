@@ -24,19 +24,80 @@ object PromptBuilder {
         currentDate: String,
         currentWeekday: String,
         replyLength: String = "正常",
-        relevantFacts: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> = emptyList()
+        relevantFacts: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> = emptyList(),
+        chatSummary: String = ""
     ): String {
         val prefix = buildPrefix(profile, todayEvents, currentDate, currentWeekday)
         val historyXml = buildHistoryXml(recentHistory)
         val factsXml = buildRelevantFactsXml(relevantFacts)
         // 动态部分（记忆 + 长度指令）放在历史之后、用户输入之前（不进入固定前缀，缓存不受影响）
         val lengthXml = "<reply_length>${esc(replyLength)}</reply_length>"
+        val summaryXml = if (chatSummary.isBlank()) "" else "<earlier_chat_summary>${esc(chatSummary)}</earlier_chat_summary>"
         return """
             $prefix
+            $summaryXml
             $historyXml
             $factsXml
             $lengthXml
         """.trimIndent()
+    }
+
+    /**
+     * 构建标准多轮消息列表（流式聊天主链路使用）。
+     *
+     * 结构：[system(画像+日程+摘要+记忆+长度指令)] + [最近 N 条真实对话] + [当前输入]
+     * 历史以真正的 user / assistant 消息下发，而不是塞进 system，
+     * 这样上下文条数可以按话题动态伸缩（见 MirrorRepository.pickContextTurns）。
+     */
+    fun buildMessages(
+        profile: UserProfileEntity,
+        todayEvents: List<ScheduleEventEntity>,
+        history: List<ChatMessageEntity>,
+        currentInput: String,
+        currentDate: String,
+        currentWeekday: String,
+        replyLength: String,
+        relevantFacts: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity>,
+        chatSummary: String,
+        imageBase64: String? = null,
+        extraContext: String = ""
+    ): List<com.mgxd.mirror.data.network.ChatMessage> {
+        var system = buildSystemPrompt(
+            profile = profile,
+            todayEvents = todayEvents,
+            recentHistory = emptyList(), // 历史已改为真实消息，不再重复塞进 system
+            currentDate = currentDate,
+            currentWeekday = currentWeekday,
+            replyLength = replyLength,
+            relevantFacts = relevantFacts,
+            chatSummary = chatSummary
+        )
+        // 联网搜索到的补充信息（梗 / 新词）拼在 system 末尾，不影响前缀缓存
+        if (extraContext.isNotBlank()) {
+            system += "\n<web_context>${esc(extraContext)}</web_context>"
+        }
+        val out = mutableListOf<com.mgxd.mirror.data.network.ChatMessage>()
+        out += com.mgxd.mirror.data.network.ChatMessage("system", system)
+        history.forEach { msg ->
+            val role = if (msg.sender == "user") "user" else "assistant"
+            if (msg.content.isNotBlank()) {
+                out += com.mgxd.mirror.data.network.ChatMessage(role, msg.content)
+            }
+        }
+        // 当前输入：带图片时用多模态数组格式（OpenAI vision 规范）
+        val userContent: Any = if (imageBase64 != null) {
+            listOf(
+                mapOf("type" to "text", "text" to currentInput),
+                mapOf(
+                    "type" to "image_url",
+                    "image_url" to mapOf("url" to "data:image/jpeg;base64,$imageBase64")
+                )
+            )
+        } else {
+            currentInput
+        }
+        out += com.mgxd.mirror.data.network.ChatMessage("user", userContent)
+        return out
     }
 
     /**
@@ -90,7 +151,7 @@ object PromptBuilder {
                     <privacy>涉及心理困扰时建议寻求现实帮助，本应用仅供自我认知与娱乐。</privacy>
                 </system>
                 <user_profile>
-                    <identity>${esc(profile.identity.ifEmpty { "未填写" })}</identity>
+                    <identity>${esc(profile.identity.ifEmpty { "未填写" })}${if (profile.identityDetail.isNotBlank()) "（${esc(profile.identityDetail)}）" else ""}</identity>
                     <personality>${esc(profile.personality.ifEmpty { "未知" })}</personality>
                     <interests>${esc(profile.interests.ifEmpty { "未知" })}</interests>
                     <habits>${esc(buildHabits(profile))}</habits>
@@ -102,6 +163,7 @@ object PromptBuilder {
                     <emotion_pattern>${esc(profile.emotionPattern.ifEmpty { "未知" })}</emotion_pattern>
                     <psychology_profile>${esc(buildPsychologyXml(profile.psychologyProfile))}</psychology_profile>
                     <learning_progress>${profile.learningProgress}%</learning_progress>
+                    ${buildCorrectionsXml(profile.speechCorrections)}
                 </user_profile>
                 <today_schedule>
                     <date>${esc(currentDate)}</date>
@@ -111,6 +173,29 @@ object PromptBuilder {
                     </events>
                 </today_schedule>
         """.trimIndent()
+    }
+
+    /**
+     * 用户对"说话方式"的纠正记录（条目 14）。
+     * 用户长按 AI 消息选择「改为我的口吻」后，纠正内容会写入画像并在此生效。
+     */
+    private fun buildCorrectionsXml(raw: String): String {
+        if (raw.isBlank() || raw == "[]") return ""
+        val items = try {
+            val arr = org.json.JSONArray(raw)
+            (0 until arr.length()).mapNotNull { i ->
+                val s = arr.optString(i, "")
+                s.ifBlank { null }
+            }
+        } catch (e: Exception) {
+            // 兼容旧的纯文本格式（换行/分号分隔）
+            raw.split('\n', ';').map { it.trim() }.filter { it.isNotBlank() }
+        }
+        if (items.isEmpty()) return ""
+        val sb = StringBuilder("<speech_corrections>\n")
+        items.forEach { sb.append("  <correction>").append(esc(it)).append("</correction>\n") }
+        sb.append("</speech_corrections>")
+        return sb.toString()
     }
 
     /**
