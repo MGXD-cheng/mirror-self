@@ -94,6 +94,7 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
 
     var input by remember { mutableStateOf("") }
     var correctTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
+    var deleteTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
     val listState = rememberLazyListState()
 
     // 选图（条目 1）
@@ -207,7 +208,7 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 }
                 MessageBubble(
                     message = msg,
-                    onDelete = { viewModel.deleteMessage(msg.id) },
+                    onDelete = { deleteTarget = msg },
                     onRetry = { viewModel.resendMessage(msg) },
                     onCorrect = { correctTarget = msg }
                 )
@@ -248,6 +249,53 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             onConfirm = { corrected ->
                 viewModel.correctSpeech(target.content, corrected)
                 correctTarget = null
+            }
+        )
+    }
+
+    // 删除单条消息的二次确认（条目 15）：设置过 PIN 时需校验
+    deleteTarget?.let { target ->
+        var pin by remember { mutableStateOf("") }
+        var pinError by remember { mutableStateOf(false) }
+        val pinRequired = !profile?.lockPin.isNullOrBlank()
+        AlertDialog(
+            onDismissRequest = { deleteTarget = null },
+            title = { Text("删除这条消息？") },
+            text = {
+                Column {
+                    Text("删除后无法恢复，也不会再发送给 AI。")
+                    if (pinRequired) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = { pin = it.filter { c -> c.isDigit() }.take(4); pinError = false },
+                            label = { Text("输入 4 位隐私锁 PIN") },
+                            isError = pinError,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (pinError) {
+                            Text(
+                                "PIN 不对",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = {
+                    if (viewModel.verifyPin(pin)) {
+                        viewModel.deleteMessage(target.id)
+                        deleteTarget = null
+                    } else {
+                        pinError = true
+                    }
+                }) { Text("删除", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = {
+                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
             }
         )
     }

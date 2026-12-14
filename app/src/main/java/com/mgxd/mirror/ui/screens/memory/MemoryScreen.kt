@@ -210,18 +210,45 @@ fun MemoryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
         )
     }
 
-    // 删除二次确认（条目 15）
+    // 删除二次确认（条目 15），已设置 PIN 时需先输入
     pendingDelete?.let { fact ->
+        var pin by remember { mutableStateOf("") }
+        var pinError by remember { mutableStateOf(false) }
+        val pinRequired = !viewModel.profile.value?.lockPin.isNullOrBlank()
         AlertDialog(
             onDismissRequest = { pendingDelete = null },
             title = { Text("删除这条记忆？") },
             text = {
-                Text("「${fact.content}」\n\n删除后「另一个我」就不记得这件事了，无法恢复。")
+                Column {
+                    Text("「${fact.content}」\n\n删除后「另一个我」就不记得这件事了，无法恢复。")
+                    if (pinRequired) {
+                        Spacer(Modifier.height(10.dp))
+                        OutlinedTextField(
+                            value = pin,
+                            onValueChange = { pin = it.filter { c -> c.isDigit() }.take(4); pinError = false },
+                            label = { Text("输入 4 位隐私锁 PIN") },
+                            isError = pinError,
+                            singleLine = true,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (pinError) {
+                            Text(
+                                "PIN 不对",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.error
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(onClick = {
-                    viewModel.deleteFactConfirmed(fact.id)
-                    pendingDelete = null
+                    if (viewModel.verifyPin(pin)) {
+                        viewModel.deleteFactConfirmed(fact.id)
+                        pendingDelete = null
+                    } else {
+                        pinError = true
+                    }
                 }) {
                     Text("确认删除", color = MaterialTheme.colorScheme.error)
                 }
