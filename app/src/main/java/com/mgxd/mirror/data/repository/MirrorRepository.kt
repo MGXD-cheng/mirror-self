@@ -1255,7 +1255,8 @@ class MirrorRepository(context: Context) {
         maxTokens: Int,
         temperature: Float,
         enableFallback: Boolean,
-        timeoutSeconds: Int
+        timeoutSeconds: Int,
+        visionModel: String = ""
     ) {
         val config = getApiConfig()
         // Base URL 智能归一化：填域名也会自动补全 /chat/completions 路径
@@ -1265,6 +1266,7 @@ class MirrorRepository(context: Context) {
             config.apiKeyEncrypted = CryptoManager.encrypt(apiKey)
         }
         config.model = model.ifBlank { "deepseek-chat" }
+        config.visionModel = visionModel.ifBlank { "deepseek-flash" }
         config.maxTokens = maxTokens
         config.temperature = temperature
         config.enableFallback = enableFallback

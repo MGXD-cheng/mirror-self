@@ -40,6 +40,7 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var apiKey by remember { mutableStateOf("") }
     var model by remember { mutableStateOf(config.model) }
+    var visionModel by remember { mutableStateOf(config.visionModel) }
     var maxTokens by remember { mutableStateOf(config.maxTokens.toString()) }
     var temperature by remember { mutableStateOf(config.temperature.toString()) }
     var enableFallback by remember { mutableStateOf(config.enableFallback) }
@@ -48,6 +49,7 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     androidx.compose.runtime.LaunchedEffect(config) {
         baseUrl = config.baseUrl
         model = config.model
+        visionModel = config.visionModel
         maxTokens = config.maxTokens.toString()
         temperature = config.temperature.toString()
         enableFallback = config.enableFallback
@@ -100,6 +102,16 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
 
         Spacer(Modifier.height(12.dp))
 
+        OutlinedTextField(
+            value = visionModel,
+            onValueChange = { visionModel = it },
+            label = { Text("视觉模型（发送图片时使用）") },
+            placeholder = { Text("deepseek-flash") },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(Modifier.height(12.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -144,7 +156,8 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     model = model,
                     maxTokens = maxTokens.toIntOrNull() ?: 1024,
                     temperature = temperature.toFloatOrNull() ?: 0.8f,
-                    enableFallback = enableFallback
+                    enableFallback = enableFallback,
+                    visionModel = visionModel
                 )
                 Toast.makeText(
                     context,

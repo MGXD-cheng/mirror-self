@@ -606,6 +606,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _apiConfigState.value = ApiConfigUiState(
                 baseUrl = config.baseUrl,
                 model = config.model,
+                visionModel = config.visionModel,
                 maxTokens = config.maxTokens,
                 temperature = config.temperature,
                 enableFallback = config.enableFallback
@@ -619,7 +620,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         model: String,
         maxTokens: Int,
         temperature: Float,
-        enableFallback: Boolean
+        enableFallback: Boolean,
+        visionModel: String = ""
     ) {
         viewModelScope.launch {
             repository.saveApiConfig(
@@ -629,7 +631,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 maxTokens = maxTokens,
                 temperature = temperature,
                 enableFallback = enableFallback,
-                timeoutSeconds = 15
+                timeoutSeconds = 30,
+                visionModel = visionModel
             )
             loadApiConfig()
         }
@@ -680,6 +683,7 @@ private const val PAGE_SIZE = 50
 data class ApiConfigUiState(
     val baseUrl: String = "https://api.deepseek.com/v1/chat/completions",
     val model: String = "deepseek-chat",
+    val visionModel: String = "deepseek-flash",
     val maxTokens: Int = 1024,
     val temperature: Float = 0.8f,
     val enableFallback: Boolean = true
