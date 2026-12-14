@@ -48,6 +48,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
         return ContentValues().apply {
             put("id", id)
             put("identity", identity)
+            put("identityDetail", identityDetail)
             put("nickname", nickname)
             put("wakeTime", wakeTime)
             put("sleepTime", sleepTime)
@@ -67,6 +68,11 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             put("activeLevel", activeLevel)
             put("askEnabled", if (askEnabled) 1 else 0)
             put("learningProgress", learningProgress)
+            put("learningEvidence", learningEvidence)
+            put("personaLocked", if (personaLocked) 1 else 0)
+            put("lockPin", lockPin)
+            put("speechCorrections", speechCorrections)
+            put("chatSummary", chatSummary)
             put("onboardingDone", if (onboardingDone) 1 else 0)
             put("updatedAt", updatedAt)
         }
@@ -76,6 +82,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
         return UserProfileEntity(
             id = getLong(getColumnIndexOrThrow("id")),
             identity = getStringOr("identity"),
+            identityDetail = getStringOr("identityDetail"),
             nickname = getStringOr("nickname"),
             wakeTime = getStringOr("wakeTime", "07:00"),
             sleepTime = getStringOr("sleepTime", "23:00"),
@@ -95,6 +102,11 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             activeLevel = getIntOr("activeLevel", 2),
             askEnabled = getIntOr("askEnabled", 1) == 1,
             learningProgress = getInt(getColumnIndexOrThrow("learningProgress")),
+            learningEvidence = getStringOr("learningEvidence"),
+            personaLocked = getIntOr("personaLocked", 0) == 1,
+            lockPin = getStringOr("lockPin"),
+            speechCorrections = getStringOr("speechCorrections", "[]"),
+            chatSummary = getStringOr("chatSummary"),
             onboardingDone = getInt(getColumnIndexOrThrow("onboardingDone")) == 1,
             updatedAt = getLong(getColumnIndexOrThrow("updatedAt"))
         )
