@@ -41,13 +41,53 @@ class MirrorDbHelper(context: Context) :
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         // 逐版本接力：如 2 → 5 会依次跑 migrateTo3、migrateTo4、migrateTo5
         // 只加列/加表、不删表，保留用户已有画像与聊天记录
+        // 每一代都用 try-catch 包裹：单代失败不阻断后续，最后由 ensureColumns 兜底补齐
         ((oldVersion + 1)..newVersion).forEach { v ->
             migrations[v]?.let { migrate ->
-                Log.d(TAG, "数据库迁移 → v$v")
-                migrate(db)
+                try {
+                    Log.d(TAG, "数据库迁移 → v$v")
+                    migrate(db)
+                } catch (e: Exception) {
+                    Log.e(TAG, "迁移 v$v 失败，交由列级自愈兜底", e)
+                }
             }
         }
         ensureColumns(db)
+    }
+
+    /**
+     * 每次打开数据库都做一次结构自愈。
+     *
+     * 这是"闪退"的最终防线：老版本遗留的库可能存在"版本号已升级、但某列缺失"的情况
+     * （历史迁移遗漏），此时任何一次查询都会抛 no such column 直接崩在启动页。
+     * 这里在 onOpen 里把缺的表、缺的列全部补齐，保证后续读写永远有字段可用。
+     */
+    override fun onOpen(db: SQLiteDatabase) {
+        super.onOpen(db)
+        try {
+            ensureTables(db)
+            ensureColumns(db)
+        } catch (e: Exception) {
+            Log.e(TAG, "onOpen 结构自愈失败", e)
+        }
+    }
+
+    /** 补齐所有建表语句（均为 CREATE TABLE IF NOT EXISTS，幂等） */
+    private fun ensureTables(db: SQLiteDatabase) {
+        TABLE_CREATE.forEach { (name, ddl) ->
+            try {
+                db.execSQL(ddl)
+            } catch (e: Exception) {
+                Log.e(TAG, "补表失败：$name", e)
+            }
+        }
+        INDEX_STATEMENTS.forEach { stmt ->
+            try {
+                db.execSQL(stmt)
+            } catch (e: Exception) {
+                Log.w(TAG, "补索引失败", e)
+            }
+        }
     }
 
     /**

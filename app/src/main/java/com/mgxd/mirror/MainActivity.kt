@@ -8,17 +8,26 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.viewModels
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ChatBubble
 import androidx.compose.material.icons.filled.CalendarMonth
@@ -65,6 +74,13 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MirrorAppRoot(viewModel: MainViewModel) {
     val profile = viewModel.profile.collectAsStateWithLifecycle().value
+    val initError = viewModel.initError.collectAsStateWithLifecycle().value
+
+    // 启动失败时显示错误页，而不是闪退
+    if (initError != null) {
+        ErrorScreen(message = initError, onRetry = { viewModel.retryInit() })
+        return
+    }
 
     if (profile == null || !profile.onboardingDone) {
         OnboardingScreen(viewModel)
@@ -105,3 +121,36 @@ private fun MirrorAppRoot(viewModel: MainViewModel) {
 }
 
 private data class TabItem(val label: String, val icon: ImageVector)
+
+/** 启动失败的兜底错误页（避免直接闪退） */
+@Composable
+private fun ErrorScreen(message: String, onRetry: () -> Unit) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(32.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Text(
+            text = "启动时出了点问题",
+            style = MaterialTheme.typography.titleMedium
+        )
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = message,
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+        Spacer(Modifier.height(16.dp))
+        Button(onClick = onRetry) { Text("重试") }
+        Spacer(Modifier.height(8.dp))
+        Text(
+            text = "若反复失败，崩溃日志已保存到 Download/MirrorSelf/",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
+        )
+    }
+}

@@ -66,6 +66,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _testResult = MutableStateFlow<String?>(null)
     val testResult: StateFlow<String?> = _testResult.asStateFlow()
 
+    /** 启动阶段的致命错误（如数据库结构异常），用于展示错误页而不是闪退 */
+    private val _initError = MutableStateFlow<String?>(null)
+    val initError: StateFlow<String?> = _initError.asStateFlow()
+
     // ---- 日程 ----
     private val _todayEvents = MutableStateFlow<List<ScheduleEventEntity>>(emptyList())
     val todayEvents: StateFlow<List<ScheduleEventEntity>> = _todayEvents.asStateFlow()
@@ -86,10 +90,30 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     init {
         viewModelScope.launch {
-            val p = repository.getProfile()
-            _profile.value = p
-            if (p.onboardingDone) {
-                refreshAll()
+            try {
+                val p = repository.getProfile()
+                _profile.value = p
+                if (p.onboardingDone) {
+                    refreshAll()
+                }
+            } catch (e: Throwable) {
+                // 数据库异常不应该让应用闪退：转成可读错误页
+                _initError.value = (e.message ?: e.javaClass.simpleName).take(200)
+            }
+        }
+    }
+
+    /** 错误页的"重试"：重新初始化 */
+    fun retryInit() {
+        _initError.value = null
+        viewModelScope.launch {
+            try {
+                val p = repository.getProfile()
+                _profile.value = p
+                if (p.onboardingDone) refreshAll()
+                else _initError.value = null
+            } catch (e: Throwable) {
+                _initError.value = (e.message ?: e.javaClass.simpleName).take(200)
             }
         }
     }
@@ -110,19 +134,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 刷新所有数据（进入主界面后调用） */
     fun refreshAll() {
         viewModelScope.launch {
-            _profile.value = repository.getProfile()
-            // 满足条件时"另一个我"主动发来消息（记忆事件/日程/兴趣/时段/回访/随机）
-            repository.proactiveMessage()
-            loadLatestMessages()
-            _facts.value = repository.getFacts()
-            val today = LocalDate.now()
-            _todayEvents.value = repository.ensureScheduleForDate(today)
-            _upcomingEvents.value = repository.getUpcomingEvents(30)
-            loadApiConfig()
-            // 首次进入（还没有聊天记录）→ 由 AI 主动发起引导对话（条目 8）
-            startOnboardingGuideIfNeeded()
-            // 学习进度按需评估（条目 6）：超过 6 小时才重新请求，避免浪费额度
-            maybeEvaluateProgress()
+            try {
+                _profile.value = repository.getProfile()
+                // 满足条件时"另一个我"主动发来消息（记忆事件/日程/兴趣/时段/回访/随机）
+                repository.proactiveMessage()
+                loadLatestMessages()
+                _facts.value = repository.getFacts()
+                val today = LocalDate.now()
+                _todayEvents.value = repository.ensureScheduleForDate(today)
+                _upcomingEvents.value = repository.getUpcomingEvents(30)
+                loadApiConfig()
+                // 首次进入（还没有聊天记录）→ 由 AI 主动发起引导对话（条目 8）
+                startOnboardingGuideIfNeeded()
+                // 学习进度按需评估（条目 6）：超过 6 小时才重新请求，避免浪费额度
+                maybeEvaluateProgress()
+            } catch (e: Throwable) {
+                _initError.value = (e.message ?: e.javaClass.simpleName).take(200)
+            }
         }
     }
 
