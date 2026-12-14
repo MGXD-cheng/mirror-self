@@ -51,11 +51,11 @@ fun ProfileScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var showDiary by remember { mutableStateOf(false) }
 
     if (showMemory) {
-        MemoryScreen(viewModel = viewModel, onBack = { showMemory = false })
+        MemoryScreen(viewModel = viewModel, modifier = modifier, onBack = { showMemory = false })
         return
     }
     if (showDiary) {
-        DiaryScreen(viewModel = viewModel, onBack = { showDiary = false })
+        DiaryScreen(viewModel = viewModel, modifier = modifier, onBack = { showDiary = false })
         return
     }
 
@@ -180,15 +180,24 @@ fun ProfileScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 if (psych.filledCount() > 0) {
                     Spacer(Modifier.height(12.dp))
                     Text(
-                        text = "心理学特征 · 完整度 ${psych.completeness()}%",
+                        text = "心理学特征 · 已收集 ${psych.filledCount()}/9 个维度",
                         style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                     LinearProgressIndicator(
-                        progress = { psych.completeness() / 100f },
+                        progress = { psych.filledCount() / 9f },
                         modifier = Modifier.fillMaxWidth().padding(top = 6.dp)
                     )
                     Spacer(Modifier.height(4.dp))
+                    val missing = psych.missingLabels()
+                    if (missing.isNotEmpty()) {
+                        Text(
+                            text = "还差：${missing.joinToString("、")}（多聊聊这些方面会自动补齐）",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(bottom = 4.dp)
+                        )
+                    }
                     for ((label, value) in psych.filledLabels()) {
                         InfoCard(label, value)
                     }

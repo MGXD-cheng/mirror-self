@@ -25,6 +25,24 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val repository: MirrorRepository =
         MirrorRepositoryProvider.get(app)
 
+    /**
+     * 协程异常兜底：View 层的任何后台任务都不应该让进程闪退。
+     * 未捕获异常统一转成可读提示（显示在对应页面的提示条里）。
+     */
+    private val crashGuard = kotlinx.coroutines.CoroutineExceptionHandler { _, e ->
+        val msg = (e.message ?: e.javaClass.simpleName).take(100)
+        _dataMessage.value = "操作失败：$msg"
+        _chatNotice.value = "出了点问题：$msg"
+        // 数据库异常同时让界面感知（避免静默无反应）
+        if (e is android.database.SQLException) {
+            _initError.value = "数据库异常：$msg"
+        }
+    }
+
+    /** 带异常兜底的 launch：替代 viewModelScope.launch 用于"用户直接触发的写操作" */
+    private fun safeLaunch(block: suspend kotlinx.coroutines.CoroutineScope.() -> Unit) =
+        viewModelScope.launch(crashGuard, block = block)
+
     // ---- 导航状态 ----
     val screen = MutableStateFlow(AppScreen.CHAT)
 
@@ -54,7 +72,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _chatNotice = MutableStateFlow<String?>(null)
     val chatNotice: StateFlow<String?> = _chatNotice.asStateFlow()
 
-    /** 当前是否有网络（无网时输入框提示"另一个我当前不在线哦~"） */
+    /** 当前是否有网络（Wi-Fi 或流量均可）。无网时输入框提示"另一个我当前不在线哦~"，
+     *  同时驱动聊天页右上角的在线状态（有网=在线，断网=离线）。 */
     private val _online = MutableStateFlow(true)
     val online: StateFlow<Boolean> = _online.asStateFlow()
 
@@ -214,7 +233,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 手动新增或保存编辑后的记忆 */
     fun saveFact(fact: FactMemoryEntity) {
-        viewModelScope.launch {
+        safeLaunch {
             if (fact.id > 0) repository.updateFact(fact) else repository.addFact(fact)
             _facts.value = repository.filterFacts(_factFilterType.value, _factKeyword.value)
             _memoryMessage.value = if (fact.id > 0) "已保存修改" else "已添加一条记忆"
@@ -223,7 +242,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     /** 删除单条记忆（界面需先二次确认） */
     fun deleteFactConfirmed(id: Long) {
-        viewModelScope.launch {
+        safeLaunch {
             repository.deleteFact(id)
             _facts.value = repository.filterFacts(_factFilterType.value, _factKeyword.value)
             _memoryMessage.value = "已删除"
@@ -233,7 +252,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 触发一次 AI 整理（结果先进预览） */
     fun organizeFacts() {
         if (_organizing.value) return
-        viewModelScope.launch {
+        safeLaunch {
             _organizing.value = true
             _memoryMessage.value = null
             try {
@@ -248,14 +267,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
-    /** 确认应用整理结果 */
+    /** 确认应用整理结果（写库阶段，失败只提示不闪退） */
     fun applyOrganize() {
         val preview = _organizePreview.value ?: return
-        viewModelScope.launch {
-            repository.applyOrganize(preview)
-            _organizePreview.value = null
-            _facts.value = repository.filterFacts(_factFilterType.value, _factKeyword.value)
-            _memoryMessage.value = "整理完成，记忆已更新"
+        safeLaunch {
+            _organizing.value = true
+            try {
+                val error = repository.applyOrganize(preview)
+                _organizePreview.value = null
+                _facts.value = repository.filterFacts(_factFilterType.value, _factKeyword.value)
+                _memoryMessage.value = error ?: "整理完成，记忆已更新"
+            } catch (e: Exception) {
+                _memoryMessage.value = "整理写入失败：${e.message ?: "未知错误"}"
+            } finally {
+                _organizing.value = false
+            }
         }
     }
 
@@ -554,6 +580,35 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
 
+    // ---- 全量备份 / 恢复 ----
+
+    /** 备份全部数据（数据库整库）到 Download */
+    fun backupAllData() {
+        viewModelScope.launch {
+            _dataMessage.value = "正在备份…"
+            try {
+                val path = repository.backupAllData()
+                _dataMessage.value = "✅ 已备份：$path"
+            } catch (e: Exception) {
+                _dataMessage.value = "备份失败：${e.message ?: "未知错误"}"
+            }
+        }
+    }
+
+    /** 从 .db 备份恢复全部数据（完成后需重启） */
+    fun restoreFromBackup(bytes: ByteArray) {
+        viewModelScope.launch {
+            _dataMessage.value = "正在恢复…"
+            val result = repository.restoreFromBackup(bytes)
+            _dataMessage.value = if (result.ok) "✅ ${result.message}" else "❌ ${result.message}"
+            if (result.ok) {
+                // 画像/消息可能整体换了，刷新一次界面状态
+                runCatching { _profile.value = repository.getProfile() }
+                runCatching { loadLatestMessages() }
+            }
+        }
+    }
+
     /** 设置 / 清除隐私锁 PIN（4 位数字，空字符串表示关闭） */
     fun setLockPin(pin: String) {
         viewModelScope.launch {
@@ -586,6 +641,34 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun refreshLanState() {
         _lanRunning.value = com.mgxd.mirror.network.LanChatService.isRunning()
+    }
+
+    // ---- 局域网共享：昵称 & 访客记录 ----
+
+    /** 访客对话记录（设置在「设置 → 局域网共享」下查看） */
+    private val _guestMessages = MutableStateFlow<List<ChatMessageEntity>>(emptyList())
+    val guestMessages: StateFlow<List<ChatMessageEntity>> = _guestMessages.asStateFlow()
+
+    fun loadGuestMessages() {
+        viewModelScope.launch {
+            _guestMessages.value = runCatching { repository.getAllGuestMessages() }.getOrDefault(emptyList())
+        }
+    }
+
+    fun clearGuestMessages() {
+        viewModelScope.launch {
+            val n = runCatching { repository.clearGuestMessages() }.getOrDefault(0)
+            loadGuestMessages()
+            _dataMessage.value = "已清空访客聊天记录（$n 条）"
+        }
+    }
+
+    /** 修改「另一个我」的昵称（局域网共享时展示给访客） */
+    fun setMirrorName(name: String) {
+        viewModelScope.launch {
+            repository.setMirrorName(name)
+            _profile.value = repository.getProfile()
+        }
     }
 
     /** 局域网共享聊天的访问地址 */

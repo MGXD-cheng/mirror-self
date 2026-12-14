@@ -71,6 +71,7 @@ object ProfileAnalyzer {
         if (correctCatchphrase(profile, message)) changes += "口头禅-纠正"
         if (detectEmoji(profile, message)) changes += "表情风格"
         if (detectIdentity(profile, message)) changes += "身份"
+        if (detectNickname(profile, message)) changes += "称呼"
 
         // 3. 性格线索
         if (detectPersonality(profile, message)) changes += "性格"
@@ -447,9 +448,35 @@ object ProfileAnalyzer {
     }
 
     private fun detectIdentity(profile: UserProfileEntity, msg: String): Boolean {
+        // ① 直白句式优先："我是学生" / "我在读高中" / "我是打工人"
+        val direct = Regex("""我(?:是|在|读|已经|也是)(?:一个|一名|个)?\s*(高中生|初中生|大学生|研究生|学生|上班族|打工人|自由职业者?|老师)""")
+        val hit = direct.find(msg)
+        if (hit != null) {
+            val raw = hit.groupValues[1]
+            when (raw) {
+                "高中生", "初中生", "大学生", "研究生", "学生" -> {
+                    profile.identity = "学生"
+                    if (raw != "学生") profile.identityDetail = raw
+                }
+                "上班族", "打工人" -> {
+                    profile.identity = "上班族"
+                    if (raw == "打工人") profile.identityDetail = "打工人"
+                }
+                "老师" -> {
+                    profile.identity = "上班族"
+                    profile.identityDetail = "老师"
+                }
+                else -> profile.identity = "自由职业"
+            }
+            return true
+        }
+
+        // ② 关键词兜底（补上「学生/上学/早八」这些明显信号）
         val map = mapOf(
-            "学生" to listOf("上课", "考试", "作业", "老师", "同学", "自习", "高考"),
-            "上班族" to listOf("上班", "加班", "开会", "老板", "同事", "工位", "通勤", "地铁"),
+            "学生" to listOf(
+                "学生", "上学", "上课", "考试", "作业", "老师", "同学", "自习", "高考", "早八", "宿舍", "放假"
+            ),
+            "上班族" to listOf("上班", "加班", "开会", "老板", "同事", "工位", "通勤", "地铁", "打卡", "工资"),
             "自由职业" to listOf("接单", "自由职业", "在家办公", "甲方", "项目")
         )
         for ((identity, keywords) in map) {
@@ -459,6 +486,39 @@ object ProfileAnalyzer {
             }
         }
         return false
+    }
+
+    /**
+     * 称呼提取：「你叫我 MGXD」「就叫我小明就行」「我叫张三」「以后喊我老王」。
+     * 之前完全没有这个逻辑，导致用户说过称呼后 AI 每次还问一遍。
+     */
+    private fun detectNickname(profile: UserProfileEntity, msg: String): Boolean {
+        if (profile.nickname.isNotBlank()) return false
+        val regex = Regex("""(?:你|就|可以|以后|平时|都)?\s*(?:叫我|喊我|称呼我|我的名字叫|我叫)\s*([\u4e00-\u9fa5A-Za-z0-9_·]{1,10})""")
+        val raw = regex.find(msg)?.groupValues?.get(1)?.trim().orEmpty()
+        if (raw.isBlank()) return false
+        // 去掉口语尾缀（吧/啊/就好/就行…）
+        var name = raw
+        val tails = listOf("就好", "就行", "就可以", "可以", "好啦", "吧", "啊", "呀", "哦", "嗯", "哈", "啦")
+        var trimmed = true
+        while (trimmed) {
+            trimmed = false
+            for (t in tails) {
+                if (name.endsWith(t) && name.length > t.length) {
+                    name = name.dropLast(t.length)
+                    trimmed = true
+                }
+            }
+        }
+        name = name.trim()
+        val blacklist = setOf(
+            "什么", "怎么", "干嘛", "一声", "名字", "啥", "谁", "你了", "我", "他", "她", "一声吧", "一下吧"
+        )
+        if (name.length !in 1..8 || name in blacklist) return false
+        // 明显不像称呼的（含疑问词/助词）直接放弃
+        if (name.any { it in "什么怎吗呢吧啊呀" }) return false
+        profile.nickname = name
+        return true
     }
 
     private fun detectPersonality(profile: UserProfileEntity, msg: String): Boolean {

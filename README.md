@@ -1,203 +1,208 @@
-# Operit Android 项目
+# 自己 · MirrorSelf
 
-这是一个基于 **Jetpack Compose** 的现代化 Android 应用开发模板。
+> 你的数字镜像
 
-## 🚀 项目特性
+一款 Android 应用：通过日常对话逐步学习你的表达习惯、事实记忆与情绪模式，长出一个「另一个我」。
+它陪你聊天、替你写日记、帮你排日程，甚至能在日程时间点主动给你发消息。
 
-✅ **Jetpack Compose** - 现代化声明式 UI 框架  
-✅ **Material Design 3** - 最新设计规范  
-✅ **Kotlin** - 100% Kotlin 编写  
-✅ **Gradle Version Catalog** - 统一依赖管理  
-✅ **开箱即用** - 包含完整项目结构  
+| 项目 | 值 |
+|---|---|
+| 包名 | `com.mgxd.mirror` |
+| 版本 | 2.0.9（versionCode 20） |
+| 平台 | Android 7.0+（minSdk 24），targetSdk 35 |
+| 构建产物 | `/sdcard/Download/自己_v{version}.apk` |
 
-## 📁 项目结构
+---
+
+## 功能
+
+### 聊天
+- 流式逐字回复，按句自动分段冒出（`StreamMarkerFilter` 处理分段标记）
+- 每条消息带时间戳，跨天自动插入日期分隔
+- 全量记录 + 分页：初始 50 条，上滑加载更早的 50 条
+- 无网络 / 接口失败：消息标红，可一键重发
+- 长按消息删除；长按 AI 消息可「改为我的口吻」让 ta 学习
+- 支持发送图片（`ImageUtil` 压缩）
+- 顶部状态条显示「正在输入中…」，右上角显示在线状态（有网即在线）
+
+### 记忆
+- **事实记忆**（`fact_memory`）：从对话中抽取的关于你的事实，按类型归类（`FactExtractor` / `FactFields`）
+- **实体问答**（`entity_ask`）：对同一个人/事反复追问的记录，驱动 `EntityCuriosity` 主动发问
+- **记忆库页面**：分类浏览、删除
+
+### AI 日记
+- 基于当天对话自动生成日记（`diary_entry`），按日期归档
+
+### 画像
+- 学习进度百分比、人格锁定开关
+- 心理学档案（`PsychologyProfile` / `ProfileAnalyzer`），由 `ProfileRefreshWorker` 定期刷新
+
+### 日程
+- 输入一段话，AI 解析成结构化日程（`ScheduleGenerator`）
+- 到点提醒：`ScheduleCheckWorker` 检查 + 通知渠道「镜像日程提醒」
+- 开机自恢复：`BootReceiver` 重新注册 Worker
+
+### 主动消息
+- `MirrorActiveWorker` 在合适的时间主动发来消息（`ActiveGreetings` / `ActiveMessenger`）
+
+### 局域网共享
+- `LanChatService` 起一个内嵌 HTTP 服务（默认端口 **8080**），同一 Wi-Fi 下用浏览器就能访问
+- 访客身份独立（`guest` / `guest_mirror`），与你自己聊天记录互不干扰
+- 「另一个我」的昵称可自定义（最多 12 字），网页标题、顶栏、气泡署名、AI 提示词自称全部联动
+- 访客记录可在「设置 → 查看局域网共享聊天记录」中查看、清空
+
+### 设置
+- 自配 AI 接口：`baseUrl` + API Key（Key 经 `CryptoManager` 加密存储）
+- 4 位隐私锁 PIN
+- 数据导出（`FileExporter`）
+
+### 隐私与容错
+- API Key 加密落库，日志输出经 `SensitiveDataMasker` 脱敏
+- `CrashHandler` 全局崩溃捕获
+- 启动阶段数据库异常不闪退，走错误页（`initError`）
+
+---
+
+## 技术栈
+
+| 类别 | 选型 |
+|---|---|
+| 语言 / UI | Kotlin 2.3.10 + Jetpack Compose（BOM 2026.01.01）+ Material 3 |
+| 构建 | AGP 9.0.0 / Gradle 9.1.0 / JDK 17 |
+| 本地存储 | 手写 SQLite（`SQLiteOpenHelper`），无 Room，`mirror.db` **v7** |
+| 网络 | Retrofit 2.9 + OkHttp 4.12 + Gson |
+| 异步 | Coroutines 1.7.3 + StateFlow |
+| 后台任务 | WorkManager 2.9 |
+| 架构 | 单 Activity + Compose 状态屏 + `MainViewModel`（StateFlow 驱动的 MVVM） |
+
+> Release 当前 **未开启 R8/混淆**（`isMinifyEnabled = false`）。
+
+---
+
+## 目录结构
 
 ```
-android-project/
-├── app/
-│   ├── src/
-│   │   ├── main/
-│   │   │   ├── java/com/java/myapplication/
-│   │   │   │   ├── MainActivity.kt          # 主Activity
-│   │   │   │   └── ui/theme/
-│   │   │   │       ├── Color.kt             # 颜色定义
-│   │   │   │       ├── Theme.kt             # 主题配置
-│   │   │   │       └── Type.kt              # 字体配置
-│   │   │   ├── res/                         # 资源文件
-│   │   │   └── AndroidManifest.xml          # 应用清单
-│   │   ├── androidTest/                     # Android测试
-│   │   └── test/                            # 单元测试
-│   ├── build.gradle.kts                     # App模块配置
-│   └── proguard-rules.pro                   # 混淆规则
-├── gradle/
-│   ├── libs.versions.toml                   # 依赖版本管理
-│   └── wrapper/                             # Gradle Wrapper
-├── build.gradle.kts                         # 项目级配置
-├── settings.gradle.kts                      # 项目设置
-├── gradle.properties                        # Gradle属性
-├── gradlew / gradlew.bat                    # Gradle命令
-└── .gitignore                               # Git忽略
+app/src/main/java/com/mgxd/mirror/
+├── MainActivity.kt              # 唯一 Activity，Compose 入口
+├── MirrorApp.kt                 # Application，初始化 DB / CrashHandler / Worker
+├── data/
+│   ├── db/
+│   │   ├── MirrorDbHelper.kt    # 建表语句唯一来源 TABLE_CREATE + 迁移注册表
+│   │   ├── AppDatabase.kt       # 单例封装
+│   │   ├── dao/                 # 7 个 DAO（手写 SQL）
+│   │   └── entity/              # 5 个实体
+│   ├── network/                 # AiApiService / AiModels / AiRepository
+│   └── repository/MirrorRepository.kt   # 业务数据汇总入口
+├── domain/                      # 纯逻辑：提示词、事实抽取、画像分析、日程生成
+│   ├── PromptBuilder.kt         # 提示词拼装（含访客版 guestSystemPrompt）
+│   ├── FactExtractor.kt / FactFields.kt
+│   ├── ProfileAnalyzer.kt / PsychologyProfile.kt
+│   ├── ScheduleGenerator.kt
+│   ├── ActiveGreetings.kt / ActiveMessenger.kt
+│   ├── EntityCuriosity.kt
+│   └── FallbackReplies.kt
+├── network/
+│   ├── LanChatServer.kt         # 内嵌 HTTP 服务 + 聊天网页（纯原生 JS 轮询）
+│   └── LanChatService.kt        # 前台服务托管
+├── ui/
+│   ├── MainViewModel.kt         # 全部状态（StateFlow）
+│   ├── screens/
+│   │   ├── chat/                # 聊天页
+│   │   ├── memory/              # 记忆库
+│   │   ├── diary/               # AI 日记
+│   │   ├── schedule/            # 日程
+│   │   ├── profile/             # 画像（含记忆库/日记子页入口）
+│   │   ├── settings/            # 设置 + GuestChatScreen（访客记录）
+│   │   └── onboarding/          # 首启引导
+│   └── theme/
+├── util/                        # CryptoManager / CrashHandler / NetworkMonitor / WebSearch ...
+└── worker/                      # 3 个 Worker + BootReceiver + WorkerScheduler
 ```
 
-## 🛠️ 快速开始
+资源：`app/src/main/res/`（自适应图标 `mipmap-anydpi-v26` + 5 档 webp + monochrome 单色图层）
 
-### 1. 环境要求
-- ✅ **JDK 17+**（必需）
-- ✅ **Gradle** (已包含 Wrapper)
-- ✅ **Android SDK** (可选，用于完整编译)
+---
 
-### 2. 构建项目
+## 构建
 
-#### 使用 Operit 内置命令按钮
-- 🔧 **初始化 Gradle Wrapper** - 首次使用
-- 🔨 **构建项目** - 编译整个项目
-- 🧹 **清理构建** - 清理构建缓存
-- 📋 **查看所有任务** - 列出可用任务
+### 环境准备
 
-#### 命令行方式
-```bash
-# Linux/Mac
-./gradlew build              # 构建项目
-./gradlew assembleDebug      # 打包Debug APK
-./gradlew installDebug       # 安装到设备
-./gradlew clean              # 清理构建
-
-# Windows
-gradlew.bat build
-gradlew.bat assembleDebug
-```
-
-### 3. 生成的APK位置
-```
-app/build/outputs/apk/debug/app-debug.apk
-```
-
-## 📦 依赖管理
-
-项目使用 **Gradle Version Catalog** 统一管理依赖版本。
-
-### 查看当前依赖
-在 `gradle/libs.versions.toml` 中定义：
-
-```toml
-[versions]
-agp = "9.0.0"
-kotlin = "2.3.10"
-composeBom = "2026.01.01"
-
-[libraries]
-androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
-androidx-compose-bom = { group = "androidx.compose", name = "compose-bom", version.ref = "composeBom" }
-```
-
-### 添加新依赖
-1. 在 `gradle/libs.versions.toml` 中添加版本和库定义
-2. 在 `app/build.gradle.kts` 中引用：
-   ```kotlin
-   dependencies {
-       implementation(libs.your.library.name)
-   }
-   ```
-
-## 🎨 自定义应用
-
-### 修改应用名称
-编辑 `app/src/main/res/values/strings.xml`：
-```xml
-<string name="app_name">你的应用名</string>
-```
-
-### 修改包名
-1. 更新 `app/build.gradle.kts` 中的 `namespace` 和 `applicationId`
-2. 重命名 `java/com/java/myapplication` 目录结构
-3. 更新 `AndroidManifest.xml` 中的包名引用
-
-### 修改主题颜色
-编辑 `app/src/main/java/.../ui/theme/Color.kt`：
-```kotlin
-val Purple80 = Color(0xFFD0BCFF)  // 修改为你的颜色
-```
-
-## 📱 Compose 示例
-
-当前 `MainActivity.kt` 包含一个简单的 Greeting 示例：
-
-```kotlin
-@Composable
-fun Greeting(name: String, modifier: Modifier = Modifier) {
-    Text(
-        text = "Hello $name!",
-        modifier = modifier
-    )
-}
-```
-
-你可以：
-- 添加更多 Composable 函数
-- 使用 Material3 组件
-- 实现导航（推荐使用 Navigation Compose）
-- 集成 ViewModel、Repository 等架构组件
-
-## 🔧 常用 Gradle 任务
-
-```bash
-./gradlew tasks              # 查看所有可用任务
-./gradlew clean              # 清理构建
-./gradlew build              # 完整构建
-./gradlew assembleDebug      # 构建Debug APK
-./gradlew assembleRelease    # 构建Release APK
-./gradlew installDebug       # 安装Debug到设备
-./gradlew test               # 运行单元测试
-./gradlew connectedAndroidTest # 运行Android测试
-```
-
-## 📝 注意事项
-
-⚠️ **关于 Android SDK**  
-- 此模板可以在 Operit 的 Ubuntu 环境中构建
-- 完整编译需要安装 Android SDK
-- 推荐使用 Android Studio 进行完整开发
-
-### ⚠️ ARM64 环境 AAPT2 替换（模板已内置）
-
-Gradle 会自动从 Google Maven 下载 AAPT2，但官方分发在 ARM64 Linux 环境下不可直接使用。
-此模板已经内置 ARM64 `aapt2`，`setup_android_env.sh` 会自动把它替换到 SDK build-tools 和 Gradle 缓存里。
-
-**模板内置来源**：
-- Release: https://github.com/ReVanced/aapt2/releases/tag/v1.0.0
-- ARM64 aapt2: https://github.com/ReVanced/aapt2/releases/download/v1.0.0/aapt2-arm64-v8a
-- SHA-256: `e5b5ff7f0d4f6ecd7fa5d05d77fed3f09f6f1bf80f078b8aada82bc578848561`
-
-**你只需要执行**
 ```bash
 chmod +x ./setup_android_env.sh
 ./setup_android_env.sh
 ```
 
-脚本会自动完成：
-- 替换 `$ANDROID_SDK/build-tools/35.0.0/aapt2`
-- 替换 `~/.gradle/caches/modules-2/files-2.1/com.android.tools.build/aapt2` 下的 jar 内二进制
-- 替换 `~/.gradle/caches/transforms-*` 中已经解压出来的 `aapt2`
+脚本会把 ARM64 版 `aapt2` 替换进 SDK build-tools 35.0.0 与 Gradle 缓存
+（官方 aapt2 在 ARM64 Linux 下不可用）。来源与校验值见脚本内注释。
 
-⚠️ **关于包名**  
-- 默认包名为 `com.mgxd.mirror`（应用名「自己」）
-- 发布前请确认包名唯一性
+### 打包 Release
 
-⚠️ **关于签名**  
-- Debug 版本自动使用调试签名
-- Release 版本需要配置签名密钥
+```bash
+./build_release.sh 2.0.9
+# → /sdcard/Download/自己_v2.0.9.apk
+```
 
-## 🌐 相关资源
+脚本流程：
 
-- [Jetpack Compose 官方文档](https://developer.android.com/jetpack/compose)
-- [Material Design 3](https://m3.material.io/)
-- [Android 开发者指南](https://developer.android.com/)
-- [Kotlin 官方文档](https://kotlinlang.org/)
+1. `assembleRelease`
+2. **校验资源是否真的进了 APK** —— AGP 9.0 在 ARM64/proot 下 `packageRelease` 会谎报成功，
+   实际 `resources.arsc` / `AndroidManifest.xml` 缺失
+3. 如果缺失：把 `linked-resources-binary-format-release.ap_` 里的资源合并进 APK，再用 `apksigner` 重新签名
+4. 拷贝到 `/sdcard/Download/`
 
-## 💡 提示
+> 版本号一致性：脚本会对比传入的 `VERSION` 与 `app/build.gradle.kts` 中的 `versionName`，
+> 并检查 `CHANGELOG.md` 是否已有对应条目，不一致会给出警告。
 
-- 使用 `./gradlew --scan` 可以查看详细的构建分析
-- 使用 `./gradlew build --info` 查看详细构建日志
-- 修改 `gradle.properties` 可以调整构建性能
+### 发版清单
 
-Happy Coding! 🤖✨
+1. `app/build.gradle.kts` 改 `versionCode` / `versionName`
+2. `CHANGELOG.md` 补上该版本的改动
+3. `./build_release.sh <versionName>`
+4. 校验产物：`unzip -l` 看条目数、`apksigner verify --print-certs` 看签名
+
+---
+
+## 数据库
+
+`mirror.db`，当前 **v7**，7 张表：
+
+| 表 | 用途 |
+|---|---|
+| `user_profile` | 画像、学习进度、人格锁、PIN、`mirrorName` |
+| `schedule_event` | 日程条目 |
+| `chat_message` | 聊天消息（含访客 `guest` / `guest_mirror`） |
+| `api_config` | AI 接口地址与加密后的 Key |
+| `fact_memory` | 事实记忆 |
+| `entity_ask` | 实体追问记录 |
+| `diary_entry` | AI 日记 |
+
+结构维护约定：
+
+- **建表语句只写一处**：`MirrorDbHelper.TABLE_CREATE`，`onCreate` 与迁移共用，避免结构漂移
+- 迁移按版本号注册（`migrateToN`），逐个顺序执行
+- `REQUIRED_COLUMNS` 做列级自愈：老库缺列时自动 `ALTER TABLE` 补齐
+
+---
+
+## 签名
+
+- Keystore：`keystore/release.jks`，alias `mirror`
+- 证书：`CN=MirrorSelf, OU=Mirror, O=LingxiTech, L=Beijing, ST=Beijing, C=CN`
+- SHA-256：`d5a3803eff2f0efefb41f92177d6a4e020e11a5cf3e89fa36970a9054e684fa5`
+
+> ⚠️ Keystore 密码当前以明文写在 `app/build.gradle.kts` 与 `build_release.sh` 中，
+> 本仓库不适合直接公开。若要开源，请先改为 `local.properties` 或环境变量读取。
+
+---
+
+## 已知问题
+
+- `wakeRegex` 会把「7:40 就上课了」误判成起床时间
+- 记忆库会存下问句类脏数据（用户提问被当成事实）
+- Release 未开启 R8，APK 体积未优化
+
+---
+
+## 更新记录
+
+见 [CHANGELOG.md](CHANGELOG.md)。

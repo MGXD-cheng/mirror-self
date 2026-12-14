@@ -137,7 +137,7 @@ class LanChatServer(
 
         when {
             method == "GET" && (path == "/" || path == "/index.html") ->
-                respond(socket, "200 OK", "text/html; charset=utf-8", CHAT_PAGE.toByteArray(Charsets.UTF_8))
+                respond(socket, "200 OK", "text/html; charset=utf-8", renderPage().toByteArray(Charsets.UTF_8))
 
             method == "POST" && path == "/send" -> {
                 val body = readBody(input, contentLength)
@@ -155,6 +155,17 @@ class LanChatServer(
 
             else -> respond(socket, "404 Not Found", "text/plain; charset=utf-8", "Not Found".toByteArray())
         }
+    }
+
+    /** 生成聊天页面（把「另一个我」的昵称注入进去） */
+    private fun renderPage(): String {
+        val name = try {
+            runBlocking { repo.getProfile() }.mirrorName.ifBlank { "另一个我" }
+        } catch (e: Exception) {
+            "另一个我"
+        }
+        val safe = name.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        return CHAT_PAGE.replace("__MIRROR_NAME__", safe)
     }
 
     /** 收到访客消息：立即返回，回复在后台生成 */
@@ -270,7 +281,7 @@ class LanChatServer(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>和另一个我聊天</title>
+<title>和__MIRROR_NAME__聊天</title>
 <style>
   * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
   body { margin:0; font-family: -apple-system, "PingFang SC", "Noto Sans CJK SC", sans-serif;
@@ -311,7 +322,7 @@ class LanChatServer(
   <button id="enter">进 入</button>
 </div>
 
-<header>另一个我 <small id="hint">局域网内可直接访问</small></header>
+<header>__MIRROR_NAME__ <small id="hint">局域网内可直接访问</small></header>
 <div id="list"></div>
 <div id="typing"></div>
 <footer>
@@ -323,6 +334,8 @@ class LanChatServer(
 var nick = "";
 var lastId = 0;
 var busy = false;
+// 「另一个我」的名字：从 header 文本读出来，避免把中文名注入 JS 字符串
+var MY_NAME = (document.querySelector("header") ? document.querySelector("header").childNodes[0].textContent : "").trim() || "另一个我";
 
 function el(id) { return document.getElementById(id); }
 
@@ -348,7 +361,7 @@ function appendMsg(m) {
   bubble.innerHTML = esc(m.text);
   var meta = document.createElement("div");
   meta.className = "meta";
-  meta.textContent = (mine ? "我" : "另一个我") + " · " + timeOf(m.ts);
+  meta.textContent = (mine ? "我" : MY_NAME) + " · " + timeOf(m.ts);
   meta.style.textAlign = mine ? "right" : "left";
   wrap.appendChild(bubble);
   wrap.appendChild(meta);

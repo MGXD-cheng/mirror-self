@@ -11,8 +11,8 @@ android {
         applicationId = "com.mgxd.mirror"
         minSdk = 24
         targetSdk = 35
-        versionCode = 12
-        versionName = "2.0.1"
+        versionCode = 20
+        versionName = "2.0.9"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         vectorDrawables {

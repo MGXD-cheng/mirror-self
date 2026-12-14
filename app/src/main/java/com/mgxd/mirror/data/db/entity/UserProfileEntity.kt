@@ -11,6 +11,7 @@ data class UserProfileEntity(
     var identity: String = "",          // 学生 / 上班族 / 自由职业 / 其他
     var identityDetail: String = "",    // 具体职务/身份细节，如"高三学生""后端工程师"
     var nickname: String = "",          // 用户对"自己"的称呼
+    var mirrorName: String = "另一个我", // 「另一个我」自己的名字（局域网共享时展示给访客）
 
     // ---- 作息 ----
     var wakeTime: String = "07:00",     // 起床基准时间

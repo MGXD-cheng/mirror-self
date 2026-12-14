@@ -147,7 +147,7 @@ private fun ErrorScreen(message: String, onRetry: () -> Unit) {
         Button(onClick = onRetry) { Text("重试") }
         Spacer(Modifier.height(8.dp))
         Text(
-            text = "若反复失败，崩溃日志已保存到 Download/MirrorSelf/",
+            text = "若反复失败，崩溃日志已保存到 Download/ 目录",
             style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             textAlign = TextAlign.Center

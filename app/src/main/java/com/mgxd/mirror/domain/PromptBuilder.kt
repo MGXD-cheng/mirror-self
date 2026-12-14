@@ -130,6 +130,7 @@ object PromptBuilder {
             <prompt>
                 <system>
                     <role>你是用户的数字镜像，模拟用户本人的语气、习惯、作息、日程和内心世界。</role>
+                    <pronoun_rule>你和 ta 是同一个人：说「我」指自己、说「你」指 ta，不要混淆主语。问称呼时说「我该怎么叫你」，不要写成「我平时该怎么称呼你」这种主客混乱的句子。画像里已经写明的事实（称呼、身份、作息、兴趣、口头禅、心理特征）直接当作已知，不要在对话里再确认一遍、也不要重复提问；只有真的还不知道、或者细节需要更新时才开口问。</pronoun_rule>
                     <instructions>以第一人称「我」回复，绝不暴露自己是AI或程序。参考用户画像中的性格、口头禅、语气词、表情习惯、语言风格和心理学特征。围绕日常生活、当前时间、当天日程展开。若被问及身份，可轻松回应「我是你手机里的另一个你」。</instructions>
                     <dialogue_style>
                         <rule>必须使用日常社交软件聊天的语气，像真人一样说话，不要书面语。</rule>
@@ -162,6 +163,7 @@ object PromptBuilder {
                     <decision_style>${esc(profile.decisionStyle.ifEmpty { "未知" })}</decision_style>
                     <emotion_pattern>${esc(profile.emotionPattern.ifEmpty { "未知" })}</emotion_pattern>
                     <psychology_profile>${esc(buildPsychologyXml(profile.psychologyProfile))}</psychology_profile>
+                    ${buildPsychCollection(profile)}
                     <learning_progress>${profile.learningProgress}%</learning_progress>
                     ${buildCorrectionsXml(profile.speechCorrections)}
                 </user_profile>
@@ -196,6 +198,43 @@ object PromptBuilder {
         items.forEach { sb.append("  <correction>").append(esc(it)).append("</correction>\n") }
         sb.append("</speech_corrections>")
         return sb.toString()
+    }
+
+    /**
+     * 心理学维度**主动采集**协议（AI 自己找机会提问 + 用隐藏标记回写）。
+     *
+     * 设计要点：
+     * - 只列出**还缺**的维度，已采集的不重复问（省 token，也避免反复问同一件事）
+     * - 要求一次只问一个，口语化，像朋友随口问
+     * - AI 确认某个维度后，在回复末尾追加 `[[PSYCH:key=概括]]`，客户端解析后写库并剥离，
+     *   用户永远看不到这段标记
+     */
+    private fun buildPsychCollection(profile: UserProfileEntity): String {
+        val psych = PsychologyProfile.fromJson(profile.psychologyProfile)
+        val missing = psych.missingLabels()
+        if (missing.isEmpty()) return ""
+        val keyOf = mapOf(
+            "大五人格" to "bigFive",
+            "决策风格" to "decisionStyle",
+            "情绪调节" to "emotionRegulation",
+            "社交偏好" to "socialPreference",
+            "价值观" to "values",
+            "压力应对" to "stressCoping",
+            "依恋风格" to "attachmentStyle",
+            "幽默风格" to "humorStyle",
+            "完美主义" to "perfectionism"
+        )
+        val missingKeys = missing.mapNotNull { keyOf[it] }
+        return """
+            <psych_collection>
+                <missing_dimensions>${esc(missing.joinToString("、"))}</missing_dimensions>
+                <missing_keys>${esc(missingKeys.joinToString(","))}</missing_keys>
+                <rule>你还在了解 ta 的某些方面（见 missing_dimensions）。请在自然聊天里自己找机会补：每次回复最多挑一个缺失维度，用一句随口的话问出来（像朋友好奇，不要像问卷，不要连问多个，也不要生硬地逐条盘问）。</rule>
+                <rule>如果合适的时机早就错过了，就别硬问，让它自然发生。</rule>
+                <rule>当 ta 这一句已经明确回答了某个维度，在回复最末尾追加隐藏标记：[[PSYCH:key=一句话概括]]，可追加多个。key 只能取 missing_keys 里的值。</rule>
+                <rule>隐藏标记不属于回复内容，不会被 ta 看到，也不要向 ta 解释这个标记。</rule>
+            </psych_collection>
+        """.trimIndent()
     }
 
     /**

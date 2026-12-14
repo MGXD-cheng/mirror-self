@@ -24,6 +24,19 @@ class AppDatabase private constructor(context: Context) {
     val entityAskDao = EntityAskDao(helper)
     val diaryDao = DiaryDao(helper)
 
+    /**
+     * 关闭底层连接（备份恢复前必须调用）。
+     * SQLiteOpenHelper 关闭后，再次 getWritableDatabase() 会自动重新打开，
+     * 所以恢复完成、重启 App 后各 DAO 仍可正常工作。
+     */
+    fun closeDatabase() {
+        try {
+            helper.close()
+        } catch (e: Exception) {
+            // 忽略
+        }
+    }
+
     companion object {
         @Volatile
         private var INSTANCE: AppDatabase? = null

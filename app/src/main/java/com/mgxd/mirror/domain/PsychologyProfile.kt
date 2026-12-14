@@ -38,6 +38,23 @@ data class PsychologyProfile(
     /** 心理学维度完整度 0-100（用于性格模拟置信度） */
     fun completeness(): Int = (filledCount() * 100 / 9)
 
+    /** 缺失的维度名（用于提示用户/AI 还差哪些） */
+    fun missingLabels(): List<String> = allLabels()
+        .filter { it.second.isBlank() }
+        .map { it.first }
+
+    private fun allLabels(): List<Pair<String, String>> = listOf(
+        "大五人格" to bigFive,
+        "决策风格" to decisionStyle,
+        "情绪调节" to emotionRegulation,
+        "社交偏好" to socialPreference,
+        "价值观" to values,
+        "压力应对" to stressCoping,
+        "依恋风格" to attachmentStyle,
+        "幽默风格" to humorStyle,
+        "完美主义" to perfectionism
+    )
+
     fun toJson(): String {
         return JSONObject().apply {
             put("bigFive", bigFive)

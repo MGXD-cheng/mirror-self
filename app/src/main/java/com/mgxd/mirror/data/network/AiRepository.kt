@@ -200,7 +200,7 @@ class AiRepository {
         val request = ChatCompletionRequest(
             model = config.model.ifEmpty { "deepseek-chat" },
             messages = listOf(ChatMessage(role = "user", content = "ping")),
-            maxTokens = 10,
+            maxTokens = 64,
             temperature = 0f
         )
         try {
@@ -214,7 +214,8 @@ class AiRepository {
             if (content != null) {
                 "✅ 连接成功！AI 响应：${content.take(40)}"
             } else {
-                "⚠️ 已连接，但返回内容为空（模型：${request.model}）"
+                "⚠️ 已连接（模型：${request.model}），但返回内容为空。" +
+                    "常见原因：maxTokens 偏小、模型是纯推理模型、或该模型名不支持 chat 接口"
             }
         } catch (e: Exception) {
             val msg = e.message ?: "未知错误"

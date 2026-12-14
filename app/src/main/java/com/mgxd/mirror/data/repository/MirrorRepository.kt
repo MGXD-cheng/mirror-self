@@ -24,9 +24,13 @@ import com.mgxd.mirror.util.SensitiveDataMasker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
+import java.io.File
+import java.text.SimpleDateFormat
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
+import java.util.Date
+import java.util.Locale
 
 /**
  * 一次聊天发送的结果。
@@ -301,14 +305,18 @@ class MirrorRepository(context: Context) {
             extraContext = webContext
         )
 
-        // 4. 流式调用
+        // 4. 流式调用（用过滤器挡住 [[PSYCH:...]] 标记，界面看不到）
+        val markerFilter = com.mgxd.mirror.util.StreamMarkerFilter()
         val reply = try {
             val config = getApiConfig()
             aiRepository.chatStream(
                 config = config,
                 messages = messages,
                 useVision = imagePath.isNotBlank(),
-                onDelta = onDelta
+                onDelta = { delta ->
+                    val safe = markerFilter.feed(delta)
+                    if (safe.isNotEmpty()) onDelta(safe)
+                }
             )
         } catch (e: Exception) {
             db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
@@ -324,12 +332,21 @@ class MirrorRepository(context: Context) {
             return@withContext ChatSendResult(false, msg, needRetry = true)
         }
 
-        // 5. 逐句落库（界面侧流式已经逐字显示，这里按句存成多条，维持"一句句冒出来"的观感）
-        if (reply.isBlank()) {
+        // 5. 解析心理学回写标记 → 写库；然后清洗正文再逐句落库
+        val psychMarkers = com.mgxd.mirror.util.PsychMarkerParser.parse(reply)
+        if (psychMarkers.isNotEmpty() && !profile.personaLocked) {
+            try {
+                applyPsychMarkers(psychMarkers)
+            } catch (e: Exception) {
+                // 画像更新失败不影响聊天
+            }
+        }
+        val cleanReply = com.mgxd.mirror.util.PsychMarkerParser.strip(reply)
+        if (cleanReply.isBlank()) {
             db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
             return@withContext ChatSendResult(false, "另一个我没说话，重发试试？", needRetry = true)
         }
-        val sentences = splitSentences(reply)
+        val sentences = splitSentences(cleanReply)
         var ts = System.currentTimeMillis()
         sentences.forEach { sentence ->
             saveMessage("mirror", sentence, ts)
@@ -352,6 +369,49 @@ class MirrorRepository(context: Context) {
     }
 
     /**
+     * 把 AI 回写的 `[[PSYCH:key=值]]` 落到画像里。
+     * 已有值的维度**不覆盖**（尊重更早的采集/用户手改），只在空槽里填。
+     * 每补一个维度额外 +2% 学习进度（上限 100）。
+     */
+    private suspend fun applyPsychMarkers(markers: List<Pair<String, String>>) {
+        val p = getProfile()
+        val psych = com.mgxd.mirror.domain.PsychologyProfile.fromJson(p.psychologyProfile)
+        var added = 0
+        for ((key, value) in markers) {
+            val current = when (key) {
+                "bigFive" -> psych.bigFive
+                "decisionStyle" -> psych.decisionStyle
+                "emotionRegulation" -> psych.emotionRegulation
+                "socialPreference" -> psych.socialPreference
+                "values" -> psych.values
+                "stressCoping" -> psych.stressCoping
+                "attachmentStyle" -> psych.attachmentStyle
+                "humorStyle" -> psych.humorStyle
+                "perfectionism" -> psych.perfectionism
+                else -> ""
+            }
+            if (current.isNotBlank()) continue
+            when (key) {
+                "bigFive" -> psych.bigFive = value
+                "decisionStyle" -> psych.decisionStyle = value
+                "emotionRegulation" -> psych.emotionRegulation = value
+                "socialPreference" -> psych.socialPreference = value
+                "values" -> psych.values = value
+                "stressCoping" -> psych.stressCoping = value
+                "attachmentStyle" -> psych.attachmentStyle = value
+                "humorStyle" -> psych.humorStyle = value
+                "perfectionism" -> psych.perfectionism = value
+            }
+            added++
+        }
+        if (added == 0) return
+        p.psychologyProfile = psych.toJson()
+        p.learningProgress = (p.learningProgress + added * 2).coerceAtMost(100)
+        p.updatedAt = System.currentTimeMillis()
+        db.userProfileDao.upsert(p)
+    }
+
+    /**
      * 让 AI 自己判断这一轮要不要追问（而不是本地定时/规则触发）。
      * 返回 null 表示"不需要追问"。失败一律返回 null，绝不打断聊天。
      */
@@ -364,19 +424,24 @@ class MirrorRepository(context: Context) {
         val known = db.factMemoryDao.getActive(20)
             .joinToString("；") { "${it.type}:${it.content}" }
             .take(600)
+        // 心理学空槽优先：日常聊天很难自然触发，交给追问主动补
+        val psychMissing = com.mgxd.mirror.domain.PsychologyProfile
+            .fromJson(getProfile().psychologyProfile).missingLabels()
         val askPrompt = """
             你在扮演用户的数字镜像，刚和本人聊完一轮。
             任务：判断这一轮是否有必要追问一个能补充"用户画像"的具体细节。
 
             已有记忆：${if (known.isBlank()) "暂无" else known}
+            心理特征空槽（优先补）：${if (psychMissing.isEmpty()) "已补齐" else psychMissing.joinToString("、")}
             用户刚说：$userInput
             你的回复：$reply
 
             规则：
             1. 只有当对方提到你还不了解的具体细节（人物、地点、习惯、喜好、身体状况、重要日子）时才追问
-            2. 一次最多一个问句，口语化、像朋友随口问的，40 字以内，不要引号
-            3. 不需要追问就只输出 NONE
-            4. 需要追问就只输出问句本身，不要解释
+            2. 若"心理特征空槽"不为空，且当前话题能自然带出其中一项，优先追问那一项（例如缺「幽默风格」就问 ta 平时爱开什么玩笑）
+            3. 一次最多一个问句，口语化、像朋友随口问的，40 字以内，不要引号
+            4. 不需要追问就只输出 NONE
+            5. 需要追问就只输出问句本身，不要解释
         """.trimIndent()
         val out = try {
             aiRepository.chat(config, askPrompt, "给结论")
@@ -712,19 +777,48 @@ class MirrorRepository(context: Context) {
         }
     }
 
-    /** 应用 AI 整理结果：更新 / 新增 / 删除 */
-    suspend fun applyOrganize(preview: OrganizePreview) {
-        preview.items.forEach { item ->
-            if (item.id > 0) {
-                db.factMemoryDao.update(item.copy(updatedAt = System.currentTimeMillis()))
-            } else {
-                db.factMemoryDao.insert(item.copy(
-                    source = com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_REPAIR,
+    /**
+     * 应用 AI 整理结果：更新 / 新增 / 删除。
+     *
+     * @return null 表示成功；否则返回可读的错误信息（**不抛异常**，避免上层协程崩溃闪退）
+     */
+    suspend fun applyOrganize(preview: OrganizePreview): String? = withContext(Dispatchers.IO) {
+        try {
+            val seen = mutableSetOf<Long>()
+            preview.items.forEach { item ->
+                val normalized = item.copy(
+                    content = item.content.trim(),
+                    fields = item.fields.ifBlank { "{}" },
                     updatedAt = System.currentTimeMillis()
-                ))
+                )
+                if (item.id > 0L) {
+                    // AI 偶尔会返回重复 id：只处理第一次，防止主键冲突
+                    if (seen.add(item.id)) {
+                        db.factMemoryDao.update(normalized)
+                    }
+                } else {
+                    db.factMemoryDao.insert(
+                        normalized.copy(
+                            source = com.mgxd.mirror.data.db.entity.FactMemoryEntity.SOURCE_REPAIR
+                        )
+                    )
+                }
+            }
+            // 待删除列表：去重，且不能把刚刚还在更新的条目误删
+            val removeIds = preview.removedIds.distinct().filter { it !in seen }
+            if (removeIds.isNotEmpty()) {
+                db.factMemoryDao.deleteByIds(removeIds)
+            }
+            null
+        } catch (e: Exception) {
+            val msg = e.message ?: e.javaClass.simpleName
+            // 兜底：转成中文提示而不是让调用方崩溃
+            when {
+                msg.contains("no such column", true) -> "数据库结构不完整（$msg），已尝试自动修复，请重启应用后再试"
+                msg.contains("UNIQUE", true) -> "有重复记录，已跳过"
+                else -> "写入失败：$msg"
             }
         }
-        db.factMemoryDao.deleteByIds(preview.removedIds)
     }
 
     /** 解析 AI 的整理结果（容错：从回复里截取第一个 [ 到最后一个 ]） */
@@ -848,7 +942,8 @@ class MirrorRepository(context: Context) {
 
     /** 画像摘要（给评估器看的文本） */
     private fun profileBrief(p: UserProfileEntity): String = buildString {
-        append("身份：").append(p.identity.ifBlank { "未填" })
+        append("称呼：").append(p.nickname.ifBlank { "未填" })
+        append("\n身份：").append(p.identity.ifBlank { "未填" })
         if (p.identityDetail.isNotBlank()) append("（").append(p.identityDetail).append("）")
         append("\n作息：").append(p.wakeTime).append(" 起 / ").append(p.sleepTime).append(" 睡")
         append("\n性格：").append(p.personality.ifBlank { "未填" })
@@ -1012,8 +1107,89 @@ class MirrorRepository(context: Context) {
     suspend fun deleteAllDiaries() {
         db.diaryDao.deleteAll()
     }
+    // ---------- 全量备份 / 恢复 ----------
 
-    // ---------- 聊天记录导出 / 导入（条目 3） ----------
+    /** 恢复结果 */
+    data class RestoreResult(val ok: Boolean, val message: String)
+
+    /**
+     * 备份**全部数据**（画像、聊天记录、记忆库、日程、日记、API 配置）为一个 .db 文件。
+     *
+     * 做法：
+     * 1. 先 `wal_checkpoint(FULL)` 把 WAL 内容合并回主库，避免快照缺最新数据
+     * 2. 优先用 `VACUUM INTO` 生成一致性快照（SQLite 3.27+ / API 29+）
+     * 3. 老系统不支持就直接复制主库文件
+     *
+     * @return 实际保存位置，例如 `Download/自己-备份-20261214-1640.db`
+     */
+    suspend fun backupAllData(): String = withContext(Dispatchers.IO) {
+        val dbFile = appContext.getDatabasePath(com.mgxd.mirror.data.db.MirrorDbHelper.DB_NAME)
+        if (!dbFile.exists()) return@withContext "数据库还没建好，先聊两句再备份吧"
+
+        val stamp = SimpleDateFormat("yyyyMMdd-HHmm", Locale.CHINA).format(Date())
+        val tmp = File(appContext.cacheDir, "backup-$stamp.db")
+
+        // 1) 合并 WAL，保证主库内容完整
+        runCatching {
+            android.database.sqlite.SQLiteDatabase
+                .openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)
+                .use { d -> d.rawQuery("PRAGMA wal_checkpoint(FULL)", null).use { it.moveToFirst() } }
+        }
+
+        // 2) 生成快照
+        val vacuumOk = runCatching {
+            android.database.sqlite.SQLiteDatabase
+                .openDatabase(dbFile.absolutePath, null, android.database.sqlite.SQLiteDatabase.OPEN_READWRITE)
+                .use { d -> d.execSQL("VACUUM INTO '${tmp.absolutePath.replace("'", "''")}'") }
+        }.isSuccess
+
+        val bytes = if (vacuumOk && tmp.exists() && tmp.length() > 0) {
+            tmp.readBytes()
+        } else {
+            dbFile.readBytes()
+        }
+        tmp.delete()
+
+        com.mgxd.mirror.util.FileExporter.saveBytesToDownloads(
+            appContext, "自己-备份-$stamp.db", bytes
+        )
+    }
+
+    /**
+     * 从备份文件恢复整库。
+     * 恢复前会把当前库另存为 `mirror.db.before-restore-<时间戳>`，万一选错文件还能救回来。
+     * 恢复完成后需**重启应用**才会全部生效。
+     */
+    suspend fun restoreFromBackup(bytes: ByteArray): RestoreResult = withContext(Dispatchers.IO) {
+        if (bytes.size < 1024) return@withContext RestoreResult(false, "文件太小，不像是备份文件")
+        val header = String(bytes, 0, minOf(15, bytes.size), Charsets.ISO_8859_1)
+        if (!header.startsWith("SQLite format3")) {
+            return@withContext RestoreResult(false, "不是有效的数据库备份（请选 .db 文件）")
+        }
+
+        val dbFile = appContext.getDatabasePath(com.mgxd.mirror.data.db.MirrorDbHelper.DB_NAME)
+        try {
+            // 1) 先关闭连接，避免覆盖时被占用
+            db.closeDatabase()
+
+            // 2) 留一份后悔药
+            if (dbFile.exists()) {
+                val bak = File(dbFile.parentFile, "mirror.db.before-restore-${System.currentTimeMillis()}")
+                dbFile.copyTo(bak, overwrite = true)
+            }
+
+            // 3) 清掉 WAL/SHM 再覆盖主库
+            File(dbFile.absolutePath + "-wal").delete()
+            File(dbFile.absolutePath + "-shm").delete()
+            dbFile.parentFile?.mkdirs()
+            dbFile.writeBytes(bytes)
+
+            RestoreResult(true, "恢复完成，请重启应用生效")
+        } catch (e: Exception) {
+            RestoreResult(false, "恢复失败：${e.message ?: e.javaClass.simpleName}")
+        }
+    }
+
 
     /** 导出全部聊天记录为 JSON 文本 */
     suspend fun exportChatHistoryJson(): String = withContext(Dispatchers.IO) {
@@ -1111,22 +1287,38 @@ class MirrorRepository(context: Context) {
     suspend fun startOnboardingGuide(): Boolean = withContext(Dispatchers.IO) {
         if (db.chatMessageDao.count() > 0) return@withContext false
         val config = getApiConfig()
-        val fallback = "嘿，我是手机里的另一个你～先问个最简单的：我平时该怎么称呼你？现在是在读书还是工作呀？"
+        val profile = getProfile()
+        val gaps = onboardingGaps(profile)
+
+        // 兜底话术：跟着已知信息走，绝不把已经知道的事再问一遍
+        val fallback = when {
+            gaps.isEmpty() -> "嘿，我是手机里的另一个你～这会儿在忙啥呢？"
+            profile.nickname.isBlank() -> "嘿，我是手机里的另一个你～我该怎么称呼你？"
+            else -> "嘿，我是手机里的另一个你～今天过得怎么样？"
+        }
 
         val first = if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) {
             fallback
         } else {
-            val profile = getProfile()
             val prompt = """
                 你是用户的「数字镜像」，刚被创建。现在你要主动开口，通过聊天慢慢了解 ta。
 
-                这一轮的目标（只挑一个，不要一次问多个）：
-                先了解 ta 的**称呼与身份**（怎么称呼、学生还是工作、具体是什么身份）。
+                已经知道的信息（**这些绝对不要再问一遍**）：
+                ${profileBrief(profile)}
+
+                还没了解的信息（按优先级排序，越靠前越优先）：
+                ${if (gaps.isEmpty()) "基本都了解了，随便聊聊日常就好" else gaps.mapIndexed { i, g -> "${i + 1}. $g" }.joinToString("\n")}
+
+                任务：
+                - 只针对上面「还没了解的信息」里**最靠前的 1 项**问一句话
+                - 如果那一项其实已经在「已经知道的信息」里了，就换成下一项
+                - 如果基本都了解了，就不要提问，改成随口聊聊 ta 的日常
 
                 要求：
                 - 一句话，口语化，像朋友微信第一句，不要客套开场白
                 - 不超过 40 字，可以带一点 ta 画像里的语气
                 - 不要用"您好""请问"这种客服腔
+                - 一轮只问一个问题，不要连问
             """.trimIndent()
             try {
                 aiRepository.chat(config, prompt, "画像：\n${profileBrief(profile)}\n现在开始。")
@@ -1138,6 +1330,25 @@ class MirrorRepository(context: Context) {
         }
         saveMessage("mirror", first)
         true
+    }
+
+    /**
+     * 开场白该问什么：只列**画像里还没有**的信息，按重要性排序。
+     * 心理学 9 维度优先补第一个空槽（日常聊天几乎触发不到，得主动问）。
+     */
+    private fun onboardingGaps(profile: UserProfileEntity): List<String> {
+        val gaps = mutableListOf<String>()
+        if (profile.nickname.isBlank()) gaps += "怎么称呼 ta"
+        if (profile.identity.isBlank()) gaps += "身份（学生还是上班族、具体做什么）"
+        if (profile.interests.isBlank()) gaps += "兴趣爱好"
+        if (profile.wakeTime.isBlank() || profile.sleepTime.isBlank()) gaps += "作息（大概几点睡、几点起）"
+        if (profile.catchphrases.isBlank() && profile.toneWords.isBlank()) gaps += "说话习惯（口头禅、常用语气词）"
+        val psychMissing = com.mgxd.mirror.domain.PsychologyProfile
+            .fromJson(profile.psychologyProfile).missingLabels()
+        if (psychMissing.isNotEmpty()) {
+            gaps += "性格侧写：${psychMissing.first()}（可以顺口问问相关的小事）"
+        }
+        return gaps
     }
 
     // ---------- 局域网共享聊天（N2） ----------
@@ -1202,7 +1413,7 @@ class MirrorRepository(context: Context) {
 
     /** 访客视角的系统提示词：只有性格与语气，没有任何隐私数据 */
     private fun guestSystemPrompt(profile: UserProfileEntity, guestName: String): String {
-        val selfName = profile.nickname.ifBlank { "另一个我" }
+        val selfName = profile.mirrorName.ifBlank { profile.nickname.ifBlank { "另一个我" } }
         return """
             <system>
               你是「$selfName」，用户的数字镜像。现在通过局域网和一个客人在聊天，客人自称「$guestName」。
@@ -1221,6 +1432,20 @@ class MirrorRepository(context: Context) {
     /** 供局域网页面轮询访客新消息 */
     suspend fun getGuestMessagesSince(afterId: Long): List<ChatMessageEntity> {
         return db.chatMessageDao.getGuestSince(afterId, 30)
+    }
+
+    /** 全部访客对话（设置页查看局域网共享记录用） */
+    suspend fun getAllGuestMessages(): List<ChatMessageEntity> = db.chatMessageDao.getAllGuest()
+
+    /** 清空访客对话 */
+    suspend fun clearGuestMessages(): Int = db.chatMessageDao.deleteAllGuest()
+
+    /** 修改「另一个我」的昵称（局域网共享展示用） */
+    suspend fun setMirrorName(name: String) {
+        val p = getProfile()
+        p.mirrorName = name.trim().take(12).ifBlank { "另一个我" }
+        p.updatedAt = System.currentTimeMillis()
+        saveProfile(p)
     }
 
     // ---------- AI 配置 ----------

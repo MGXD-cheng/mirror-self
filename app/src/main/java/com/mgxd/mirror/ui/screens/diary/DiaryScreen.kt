@@ -44,7 +44,7 @@ import com.mgxd.mirror.ui.MainViewModel
  * 只有当天的聊天记录存在时才会生成，存摘要而非事实。
  */
 @Composable
-fun DiaryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
+fun DiaryScreen(viewModel: MainViewModel, modifier: Modifier = Modifier, onBack: () -> Unit) {
     val diaries by viewModel.diaries.collectAsStateWithLifecycle()
     val busy by viewModel.diaryBusy.collectAsStateWithLifecycle()
     val message by viewModel.dataMessage.collectAsStateWithLifecycle()
@@ -52,7 +52,7 @@ fun DiaryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
 
     LaunchedEffect(Unit) { viewModel.loadDiaries() }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()

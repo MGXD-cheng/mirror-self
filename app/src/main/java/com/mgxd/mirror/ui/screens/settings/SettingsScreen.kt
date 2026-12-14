@@ -36,6 +36,20 @@ import com.mgxd.mirror.ui.MainViewModel
 fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val config by viewModel.apiConfigState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+    val profile by viewModel.profile.collectAsStateWithLifecycle()
+
+    // 局域网共享记录（全屏子页）
+    var showGuestChat by remember { mutableStateOf(false) }
+    // 「另一个我」昵称草稿
+    var mirrorNameDraft by remember { mutableStateOf("") }
+    androidx.compose.runtime.LaunchedEffect(profile?.mirrorName) {
+        mirrorNameDraft = profile?.mirrorName.orEmpty().ifBlank { "另一个我" }
+    }
+
+    if (showGuestChat) {
+        GuestChatScreen(viewModel = viewModel, modifier = modifier, onBack = { showGuestChat = false })
+        return
+    }
 
     var baseUrl by remember { mutableStateOf(config.baseUrl) }
     var apiKey by remember { mutableStateOf("") }
@@ -304,6 +318,84 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
 
         Spacer(Modifier.height(12.dp))
 
+        // ---- 全量备份 / 恢复（含画像、聊天、记忆库、日程、日记、API 配置） ----
+        Button(
+            onClick = { viewModel.backupAllData() },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("备份全部数据到 Download")
+        }
+        Text(
+            text = "生成 自己-备份-时间.db，内含画像、聊天记录、记忆库、日程、日记和 API 配置",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, bottom = 6.dp)
+        )
+
+        val restoreLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
+            androidx.activity.result.contract.ActivityResultContracts.OpenDocument()
+        ) { uri ->
+            if (uri != null) {
+                try {
+                    val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                    if (bytes == null || bytes.isEmpty()) {
+                        Toast.makeText(context, "文件读取失败或为空", Toast.LENGTH_SHORT).show()
+                    } else {
+                        viewModel.restoreFromBackup(bytes)
+                    }
+                } catch (e: Exception) {
+                    Toast.makeText(context, "读取失败：${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        Button(
+            onClick = { restoreLauncher.launch(arrayOf("*/*")) },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("从备份文件恢复数据")
+        }
+        Text(
+            text = "会用备份覆盖当前数据（当前库会自动留一份 .before-restore 备份），恢复后需重启应用",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+
+        Spacer(Modifier.height(12.dp))
+
+        // ---- 局域网共享 ----
+        Spacer(Modifier.height(16.dp))
+        Text(
+            text = "局域网共享",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.height(8.dp))
+
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            OutlinedTextField(
+                value = mirrorNameDraft,
+                onValueChange = { if (it.length <= 12) mirrorNameDraft = it },
+                label = { Text("「另一个我」的昵称") },
+                placeholder = { Text("另一个我") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { viewModel.setMirrorName(mirrorNameDraft) },
+                enabled = mirrorNameDraft.isNotBlank()
+            ) {
+                Text("保存")
+            }
+        }
+        Text(
+            text = "访客打开网页时，聊天标题和对方气泡上显示的就是这个名字",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp, bottom = 8.dp)
+        )
+
         // 局域网共享（N2）
         val lanRunning by viewModel.lanRunning.collectAsStateWithLifecycle()
         androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.refreshLanState() }
@@ -335,6 +427,22 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 color = MaterialTheme.colorScheme.primary
             )
         }
+
+        Spacer(Modifier.height(8.dp))
+
+        // 查看访客聊天记录
+        Button(
+            onClick = { showGuestChat = true },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("查看局域网共享聊天记录")
+        }
+        Text(
+            text = "访客对话不进你的主聊天列表，只在这里单独留档（仅存本地）",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp)
+        )
 
         Spacer(Modifier.height(12.dp))
 

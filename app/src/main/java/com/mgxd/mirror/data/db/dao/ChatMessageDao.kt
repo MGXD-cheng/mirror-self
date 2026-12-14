@@ -61,6 +61,23 @@ class ChatMessageDao(private val helper: SQLiteOpenHelper) {
         list
     }
 
+    /** 全部访客对话（供设置页查看局域网共享记录） */
+    suspend fun getAllGuest(): List<ChatMessageEntity> = withContext(Dispatchers.IO) {
+        val list = mutableListOf<ChatMessageEntity>()
+        helper.readableDatabase.query(
+            "chat_message", null,
+            "sender IN ('guest','guest_mirror')", null, null, null, "timestamp ASC"
+        ).use { c ->
+            while (c.moveToNext()) list.add(c.toMessage())
+        }
+        list
+    }
+
+    /** 清空访客对话 */
+    suspend fun deleteAllGuest(): Int = withContext(Dispatchers.IO) {
+        helper.writableDatabase.delete("chat_message", "sender IN ('guest','guest_mirror')", null)
+    }
+
     /** 全部消息（升序），用于导出 */
     suspend fun getAll(): List<ChatMessageEntity> = withContext(Dispatchers.IO) {
         val list = mutableListOf<ChatMessageEntity>()

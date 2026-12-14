@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  「自己」自适应图标 · 单色层（Android 13+ 主题图标 / Material You）
+  系统会忽略这里的颜色，只取 alpha 通道作为剪影模板并统一上色，
+  所以这里只区分「浓淡」不区分「色彩」。
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 外环：留 35% 浓度，保住「回声」的层次 -->
+    <path
+        android:pathData="M25,54a29,29 0 1,0 58,0a29,29 0 1,0 -58,0z"
+        android:fillColor="#00000000"
+        android:strokeColor="#59FFFFFF"
+        android:strokeWidth="2.6" />
+
+    <!-- 内环：实心描边 -->
+    <path
+        android:pathData="M36.5,54a17.5,17.5 0 1,0 35,0a17.5,17.5 0 1,0 -35,0z"
+        android:fillColor="#00000000"
+        android:strokeColor="#FFFFFFFF"
+        android:strokeWidth="3.6" />
+
+    <!-- 中心核心 -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M49.2,54a4.8,4.8 0 1,0 9.6,0a4.8,4.8 0 1,0 -9.6,0z" />
+</vector>

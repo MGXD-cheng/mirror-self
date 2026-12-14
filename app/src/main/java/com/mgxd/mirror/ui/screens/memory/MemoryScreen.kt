@@ -64,7 +64,7 @@ import java.util.Locale
  * - 支持一键「AI 整理」：去重合并、补全归类，结果先预览再落库
  */
 @Composable
-fun MemoryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
+fun MemoryScreen(viewModel: MainViewModel, modifier: Modifier = Modifier, onBack: () -> Unit) {
     val facts by viewModel.facts.collectAsStateWithLifecycle()
     val organizing by viewModel.organizing.collectAsStateWithLifecycle()
     val preview by viewModel.organizePreview.collectAsStateWithLifecycle()
@@ -78,7 +78,7 @@ fun MemoryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
 
     LaunchedEffect(Unit) { viewModel.setFactFilter(null, "") }
 
-    Column(modifier = Modifier.fillMaxSize()) {
+    Column(modifier = modifier.fillMaxSize()) {
         // 顶栏
         Row(
             modifier = Modifier
@@ -170,12 +170,14 @@ fun MemoryScreen(viewModel: MainViewModel, onBack: () -> Unit) {
                 )
             }
         } else {
+            // 防御：AI 整理后万一出现重复 id，LazyColumn 的 key 冲突会直接崩溃，这里先去重
+            val safeFacts = remember(facts) { facts.distinctBy { it.id } }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                items(facts, key = { it.id }) { fact ->
+                items(safeFacts, key = { it.id }) { fact ->
                     FactCard(
                         fact = fact,
                         onClick = { editing = fact },

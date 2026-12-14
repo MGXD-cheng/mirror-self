@@ -50,6 +50,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             put("identity", identity)
             put("identityDetail", identityDetail)
             put("nickname", nickname)
+            put("mirrorName", mirrorName)
             put("wakeTime", wakeTime)
             put("sleepTime", sleepTime)
             put("commuteTime", commuteTime)
@@ -84,6 +85,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             identity = getStringOr("identity"),
             identityDetail = getStringOr("identityDetail"),
             nickname = getStringOr("nickname"),
+            mirrorName = getStringOr("mirrorName", "另一个我").ifBlank { "另一个我" },
             wakeTime = getStringOr("wakeTime", "07:00"),
             sleepTime = getStringOr("sleepTime", "23:00"),
             commuteTime = getStringOr("commuteTime", "08:30"),

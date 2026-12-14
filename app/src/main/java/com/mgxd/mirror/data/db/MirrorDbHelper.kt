@@ -29,7 +29,8 @@ class MirrorDbHelper(context: Context) :
         3 to ::migrateTo3,
         4 to ::migrateTo4,
         5 to ::migrateTo5,
-        6 to ::migrateTo6
+        6 to ::migrateTo6,
+        7 to ::migrateTo7
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -150,6 +151,13 @@ class MirrorDbHelper(context: Context) :
     }
 
     /**
+     * V6 → V7：「另一个我」的昵称（局域网共享时展示给访客）。
+     */
+    private fun migrateTo7(db: SQLiteDatabase) {
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN mirrorName TEXT NOT NULL DEFAULT '另一个我'")
+    }
+
+    /**
      * 列级自愈：核对每张表的关键列，缺失则补上。
      * 用于修复"代码加列但忘记写迁移"造成的历史遗漏（老用户会报 no such column）。
      * PRAGMA 查询 + ALTER 均为幂等操作，可安全重复执行。
@@ -184,7 +192,7 @@ class MirrorDbHelper(context: Context) :
         private const val TAG = "MirrorDb"
 
         const val DB_NAME = "mirror.db"
-        const val DB_VERSION = 6
+        const val DB_VERSION = 7
 
         /** 全部建表语句（唯一结构描述源，onCreate 与迁移共用）。 */
         private val TABLE_CREATE: Map<String, String> = mapOf(
@@ -195,6 +203,7 @@ class MirrorDbHelper(context: Context) :
                         identity TEXT NOT NULL DEFAULT '',
                         identityDetail TEXT NOT NULL DEFAULT '',
                         nickname TEXT NOT NULL DEFAULT '',
+                        mirrorName TEXT NOT NULL DEFAULT '另一个我',
                         wakeTime TEXT NOT NULL DEFAULT '07:00',
                         sleepTime TEXT NOT NULL DEFAULT '23:00',
                         commuteTime TEXT NOT NULL DEFAULT '08:30',
@@ -217,6 +226,7 @@ class MirrorDbHelper(context: Context) :
                         personaLocked INTEGER NOT NULL DEFAULT 0,
                         speechCorrections TEXT NOT NULL DEFAULT '[]',
                         chatSummary TEXT NOT NULL DEFAULT '',
+                        lockPin TEXT NOT NULL DEFAULT '',
                         onboardingDone INTEGER NOT NULL DEFAULT 0,
                         updatedAt INTEGER NOT NULL DEFAULT 0
                     )
@@ -331,6 +341,7 @@ class MirrorDbHelper(context: Context) :
                 "speechCorrections" to "TEXT NOT NULL DEFAULT '[]'",
                 "chatSummary" to "TEXT NOT NULL DEFAULT ''",
                 "lockPin" to "TEXT NOT NULL DEFAULT ''",
+                "mirrorName" to "TEXT NOT NULL DEFAULT '另一个我'",
                 "onboardingDone" to "INTEGER NOT NULL DEFAULT 0",
                 "updatedAt" to "INTEGER NOT NULL DEFAULT 0"
             ),

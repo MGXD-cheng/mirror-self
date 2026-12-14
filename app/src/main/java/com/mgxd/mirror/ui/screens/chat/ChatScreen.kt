@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -97,6 +98,9 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var deleteTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
     val listState = rememberLazyListState()
 
+    // 防御：临时消息/重发可能造成 id 冲突，LazyColumn key 重复会直接崩溃
+    val safeMessages = remember(messages) { messages.distinctBy { it.id } }
+
     // 选图（条目 1）
     val imagePicker = androidx.activity.compose.rememberLauncherForActivityResult(
         androidx.activity.result.contract.ActivityResultContracts.GetContent()
@@ -130,7 +134,15 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     }
 
     Column(modifier = modifier.fillMaxSize()) {
-        // 顶部：学习进度（保持原有信息，样式统一为细条）
+        // 顶部：名字 + 学习进度 + 在线状态（有网即在线，Wi-Fi / 流量都算）
+        val appContext = androidx.compose.ui.platform.LocalContext.current
+        DisposableEffect(Unit) {
+            viewModel.refreshOnline()
+            val unregister = com.mgxd.mirror.util.NetworkMonitor.observe(appContext) {
+                viewModel.refreshOnline()
+            }
+            onDispose { unregister() }
+        }
         profile?.let { p ->
             Row(
                 modifier = Modifier
@@ -139,7 +151,7 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Text(
-                    text = "另一个我 · 学习 ${p.learningProgress}%",
+                    text = "${p.mirrorName.ifBlank { "另一个我" }} · 学习 ${p.learningProgress}%",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.primary
                 )
@@ -151,6 +163,8 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                         color = MaterialTheme.colorScheme.tertiary
                     )
                 }
+                Spacer(Modifier.weight(1f))
+                OnlineBadge(online = online)
             }
         }
 
@@ -200,9 +214,10 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                 }
             }
 
-            itemsIndexed(messages, key = { _, m -> m.id }) { index, msg ->
+            // 防御：临时消息/重发可能造成 id 冲突，LazyColumn key 重复会直接崩溃
+            itemsIndexed(safeMessages, key = { _, m -> m.id }) { index, msg ->
                 // 跨天插入日期分隔
-                val showDate = index == 0 || !isSameDay(messages[index - 1].timestamp, msg.timestamp)
+                val showDate = index == 0 || !isSameDay(safeMessages[index - 1].timestamp, msg.timestamp)
                 if (showDate) {
                     DateDivider(msg.timestamp)
                 }
@@ -372,6 +387,27 @@ private fun NoticeBar(message: String, onClose: () -> Unit) {
                 )
             }
         }
+    }
+}
+
+/** 在线状态徽标：有网络（Wi-Fi 或流量）→ 翠绿色圆点「在线」，断网 → 灰色圆点「离线」 */
+@Composable
+private fun OnlineBadge(online: Boolean) {
+    val dotColor = if (online) Color(0xFF00C853) else Color(0xFF9E9E9E)
+    val textColor = if (online) Color(0xFF00A846) else Color(0xFF757575)
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Box(
+            modifier = Modifier
+                .size(7.dp)
+                .clip(CircleShape)
+                .background(dotColor)
+        )
+        Spacer(Modifier.width(4.dp))
+        Text(
+            text = if (online) "在线" else "离线",
+            style = MaterialTheme.typography.labelSmall,
+            color = textColor
+        )
     }
 }
 

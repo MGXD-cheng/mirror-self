@@ -172,7 +172,8 @@ class FactMemoryDao(private val helper: SQLiteOpenHelper) {
 
     suspend fun deleteByIds(ids: List<Long>) = withContext(Dispatchers.IO) {
         if (ids.isEmpty()) return@withContext
-        val placeholders = ids.joinToString("") { "?" }
+        // 注意：分隔符必须是 ","，否则会拼成 "?????????" → SQL syntax error
+        val placeholders = ids.joinToString(",") { "?" }
         helper.writableDatabase.delete("fact_memory", "id IN ($placeholders)", ids.map { it.toString() }.toTypedArray())
     }
 
