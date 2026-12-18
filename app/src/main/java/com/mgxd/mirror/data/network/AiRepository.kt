@@ -14,10 +14,30 @@ import retrofit2.Retrofit
 import retrofit2.converter.gson.GsonConverterFactory
 import java.util.concurrent.TimeUnit
 
+/** 一次 AI 调用的用量信息（供上层写入 usage_log 表） */
+data class AiUsageInfo(
+    val model: String,
+    val source: String,
+    val hitTokens: Int,
+    val missTokens: Int,
+    val outTokens: Int,
+    val reasoningTokens: Int,
+    val searchCount: Int
+)
+
+/** 流式调用的完整结果：正文 + 引用来源 + 用量 */
+data class ChatStreamResult(
+    val text: String,
+    val sources: List<SourceRef> = emptyList(),
+    val usage: Usage? = null
+)
+
 /**
  * AI 服务仓库：封装 DeepSeek（及其他 OpenAI 兼容接口）调用。
  * - 支持自定义 Base URL / API Key / 模型（文本模型 + 视觉模型）
  * - 支持 **SSE 流式输出**（聊天主链路）与非流式（画像分析、日记等后台任务）
+ * - v2.1：思考模式（thinking）、DeepSeek 服务端联网搜索（deepseek_web_search）、
+ *   usage 解析（缓存命中率 / 消费）与搜索事件回调
  * - 失败不再本地兜底，由上层给出离线提示
  */
 class AiRepository {
@@ -25,6 +45,9 @@ class AiRepository {
     private var cachedService: AiApiService? = null
 
     private val gson = Gson()
+
+    /** 用量监听：每次成功调用后回调，由 MirrorRepository 落库 */
+    var usageListener: ((AiUsageInfo) -> Unit)? = null
 
     private fun getService(timeoutSeconds: Int): AiApiService {
         cachedService?.let { return it }
@@ -48,6 +71,22 @@ class AiRepository {
             .also { cachedService = it }
     }
 
+    /** 上报一次调用的用量（无 usage 时不上报） */
+    private fun reportUsage(model: String, source: String, usage: Usage?) {
+        if (usage == null) return
+        val info = AiUsageInfo(
+            model = model,
+            source = source,
+            hitTokens = usage.hitTokens(),
+            missTokens = usage.missTokens(),
+            outTokens = usage.outTokens(),
+            reasoningTokens = usage.reasoningTokens(),
+            searchCount = usage.searchCount()
+        )
+        if (info.hitTokens == 0 && info.missTokens == 0 && info.outTokens == 0) return
+        runCatching { usageListener?.invoke(info) }
+    }
+
     /**
      * 非流式调用（后台任务用：画像分析、追问生成、日记、记忆整理等）。
      * @return AI 回复文本；失败抛异常
@@ -55,14 +94,16 @@ class AiRepository {
     suspend fun chat(
         config: ApiConfigEntity,
         systemPrompt: String,
-        userInput: String
+        userInput: String,
+        usageTag: String = "other"
     ): String = withContext(Dispatchers.IO) {
         val apiKey = CryptoManager.decrypt(config.apiKeyEncrypted)
         if (apiKey.isEmpty()) throw ApiKeyMissingException()
 
+        val model = config.model.ifEmpty { "deepseek-chat" }
         val service = getService(config.timeoutSeconds.coerceAtLeast(10))
         val request = ChatCompletionRequest(
-            model = config.model.ifEmpty { "deepseek-chat" },
+            model = model,
             messages = listOf(
                 ChatMessage(role = "system", content = systemPrompt),
                 ChatMessage(role = "user", content = userInput)
@@ -78,6 +119,7 @@ class AiRepository {
         )
 
         response.error?.let { throw IllegalStateException(it.message ?: "API 返回错误") }
+        reportUsage(model, usageTag, response.usage)
 
         response.choices?.firstOrNull()?.message?.text()
             ?: throw IllegalStateException("AI 返回为空")
@@ -89,14 +131,16 @@ class AiRepository {
     suspend fun chatMessages(
         config: ApiConfigEntity,
         messages: List<ChatMessage>,
-        maxTokens: Int = config.maxTokens
+        maxTokens: Int = config.maxTokens,
+        usageTag: String = "other"
     ): String = withContext(Dispatchers.IO) {
         val apiKey = CryptoManager.decrypt(config.apiKeyEncrypted)
         if (apiKey.isEmpty()) throw ApiKeyMissingException()
 
+        val model = config.model.ifEmpty { "deepseek-chat" }
         val service = getService(config.timeoutSeconds.coerceAtLeast(10))
         val request = ChatCompletionRequest(
-            model = config.model.ifEmpty { "deepseek-chat" },
+            model = model,
             messages = messages,
             maxTokens = maxTokens,
             temperature = config.temperature
@@ -107,13 +151,20 @@ class AiRepository {
             request = request
         )
         response.error?.let { throw IllegalStateException(it.message ?: "API 返回错误") }
+        reportUsage(model, usageTag, response.usage)
         response.choices?.firstOrNull()?.message?.text()
             ?: throw IllegalStateException("AI 返回为空")
     }
 
     /**
      * 流式调用（聊天主链路）。
-     * 每收到一段增量文本就回调 [onDelta]（在 IO 线程），全部结束后返回完整文本。
+     * 每收到一段增量文本就回调 [onDelta]（在 IO 线程），全部结束后返回完整结果。
+     *
+     * v2.1 新增：
+     * - [enableThinking]：开启思考模式（delta.reasoning_content 通过 [onThinkingDelta] 回传）
+     * - [enableWebSearch]：声明 DeepSeek 服务端联网工具 deepseek_web_search
+     *   （思考开 = 深度思考搜索；思考关 = 普通联网搜索；是否搜索由模型判断）
+     * - [onSearchEvent]：搜索/阅读进程的小提示，直接可用于 UI
      *
      * @param messages 完整消息列表（system + 多轮历史 + 当前输入）
      * @param useVision 是否使用视觉模型（消息中含图片时）
@@ -125,20 +176,36 @@ class AiRepository {
         config: ApiConfigEntity,
         messages: List<ChatMessage>,
         useVision: Boolean = false,
-        onDelta: (String) -> Unit
-    ): String = withContext(Dispatchers.IO) {
+        usageTag: String = "chat",
+        enableThinking: Boolean = false,
+        enableWebSearch: Boolean = false,
+        onDelta: (String) -> Unit,
+        onThinkingDelta: ((String) -> Unit)? = null,
+        onSearchEvent: ((String) -> Unit)? = null
+    ): ChatStreamResult = withContext(Dispatchers.IO) {
         val apiKey = CryptoManager.decrypt(config.apiKeyEncrypted)
         if (apiKey.isEmpty()) throw ApiKeyMissingException()
 
         val model = if (useVision) config.visionModel.ifEmpty { "deepseek-flash" }
         else config.model.ifEmpty { "deepseek-chat" }
 
+        // DeepSeek 专有字段只在 DeepSeek 模型上使用（其他 OpenAI 兼容接口传了会 400）
+        val isDeepSeek = model.startsWith("deepseek")
+        val thinking = if (enableThinking && isDeepSeek) ThinkingConfig("enabled") else null
+        // 文档要求 deepseek_web_search 必须用 deepseek-flash
+        val tools = if (enableWebSearch && model.startsWith("deepseek-flash")) {
+            listOf(ToolSpec("deepseek_web_search"))
+        } else null
+
         val body = ChatCompletionRequest(
             model = model,
             messages = messages,
             maxTokens = config.maxTokens,
             temperature = config.temperature,
-            stream = true
+            stream = true,
+            thinking = thinking,
+            tools = tools,
+            streamOptions = StreamOptions(includeUsage = true)
         )
         val json = gson.toJson(body)
 
@@ -162,6 +229,9 @@ class AiRepository {
             }
             val source = response.body?.source() ?: throw IllegalStateException("响应体为空")
             val sb = StringBuilder()
+            var finalUsage: Usage? = null
+            val sources = LinkedHashMap<String, SourceRef>()
+
             while (true) {
                 val line = try {
                     source.readUtf8Line()
@@ -175,17 +245,74 @@ class AiRepository {
                 if (data.isEmpty()) continue
                 if (data == "[DONE]") break
                 try {
-                    val chunk = gson.fromJson(data, StreamChunk::class.java)
-                    val delta = chunk?.choices?.firstOrNull()?.delta?.content
-                    if (!delta.isNullOrEmpty()) {
-                        sb.append(delta)
-                        onDelta(delta)
+                    val chunk = gson.fromJson(data, StreamChunk::class.java) ?: continue
+                    chunk.usage?.let { finalUsage = it }
+
+                    val choice = chunk.choices?.firstOrNull() ?: continue
+
+                    // 搜索/阅读事件
+                    choice.serverToolEvent?.let { ev ->
+                        when (ev.type) {
+                            "call_started" -> {
+                                val action = ev.call?.action
+                                val queries = action?.queries.orEmpty()
+                                when {
+                                    queries.isNotEmpty() -> onSearchEvent?.invoke(
+                                        "正在搜索：" + queries.joinToString(" / ").take(50)
+                                    )
+                                    action?.url != null -> onSearchEvent?.invoke(
+                                        "正在阅读：" + action.url.take(60)
+                                    )
+                                }
+                            }
+                            "call_completed" -> {
+                                collectSources(ev.call, sources)
+                            }
+                        }
+                    }
+
+                    val delta = choice.delta ?: continue
+                    delta.reasoningContent?.let { if (it.isNotEmpty()) onThinkingDelta?.invoke(it) }
+                    delta.content?.let { d ->
+                        if (d.isNotEmpty()) {
+                            sb.append(d)
+                            onDelta(d)
+                        }
+                    }
+                    // 最终块一次性带回完整 server_tool_calls 与 annotations
+                    delta.serverToolCalls?.forEach { step ->
+                        step.calls?.forEach { collectSources(it, sources) }
+                    }
+                    delta.annotations?.forEach { a ->
+                        val uc = a.urlCitation
+                        val url = uc?.url
+                        if (!url.isNullOrBlank()) {
+                            sources.putIfAbsent(url, SourceRef(uc.title?.ifBlank { url } ?: url, url))
+                        }
                     }
                 } catch (e: Exception) {
                     // 单个坏块忽略，不影响整体
                 }
             }
-            sb.toString()
+
+            reportUsage(model, usageTag, finalUsage)
+
+            ChatStreamResult(
+                text = sb.toString(),
+                sources = sources.values.toList(),
+                usage = finalUsage
+            )
+        }
+    }
+
+    /** 收集一次服务端工具调用产生的来源（搜索结果 / 打开的网页） */
+    private fun collectSources(call: ServerToolCall?, out: MutableMap<String, SourceRef>) {
+        if (call == null) return
+        call.sources?.forEach { s ->
+            val url = s.url
+            if (!url.isNullOrBlank()) {
+                out.putIfAbsent(url, SourceRef(s.title?.ifBlank { s.siteName ?: url } ?: url, url))
+            }
         }
     }
 

@@ -92,6 +92,9 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     val online by viewModel.online.collectAsStateWithLifecycle()
     val hasMore by viewModel.hasMoreHistory.collectAsStateWithLifecycle()
     val loadingOlder by viewModel.loadingOlder.collectAsStateWithLifecycle()
+    // v2.1：服务端联网搜索状态 / 思考预览
+    val searchStatus by viewModel.searchStatus.collectAsStateWithLifecycle()
+    val thinking by viewModel.thinkingText.collectAsStateWithLifecycle()
 
     var input by remember { mutableStateOf("") }
     var correctTarget by remember { mutableStateOf<ChatMessageEntity?>(null) }
@@ -171,6 +174,38 @@ fun ChatScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
         // 顶部「正在输入中…」状态条（条目 18）
         AnimatedVisibility(visible = streaming != null, enter = fadeIn(), exit = fadeOut()) {
             TypingStatusBar()
+        }
+
+        // v2.1：思考模式预览（最多 2 行）
+        if (!thinking.isNullOrBlank()) {
+            Text(
+                text = thinking.orEmpty(),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.7f),
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+            )
+        }
+
+        // v2.1：服务端联网搜索状态（「正在搜索：xxx」）
+        if (!searchStatus.isNullOrBlank()) {
+            Surface(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+                color = MaterialTheme.colorScheme.tertiaryContainer,
+                shape = RoundedCornerShape(12.dp)
+            ) {
+                Text(
+                    text = "🔍 " + searchStatus.orEmpty(),
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onTertiaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+            }
         }
 
         // 离线 / 接口错误提示条（可关闭）
@@ -539,6 +574,51 @@ private fun MessageBubble(
                         Text("重发", style = MaterialTheme.typography.labelSmall)
                     }
                 }
+            }
+
+            // v2.1：联网搜索引用来源（可展开）
+            if (message.sourcesJson.isNotBlank()) {
+                SourceStrip(message.sourcesJson)
+            }
+        }
+    }
+}
+
+/** v2.1：联网搜索的引用来源（折叠展示：参考 N 篇） */
+@Composable
+private fun SourceStrip(sourcesJson: String) {
+    var expanded by remember { mutableStateOf(false) }
+    val sources = remember(sourcesJson) {
+        runCatching {
+            val arr = org.json.JSONArray(sourcesJson)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                val url = o.optString("url", "").trim()
+                if (url.isBlank()) null else (o.optString("title", url).trim() to url)
+            }
+        }.getOrDefault(emptyList())
+    }
+    if (sources.isEmpty()) return
+    Column(modifier = Modifier.padding(top = 4.dp, start = 4.dp, end = 4.dp)) {
+        Text(
+            text = if (expanded) "▾ 参考 ${sources.size} 篇" else "▸ 参考 ${sources.size} 篇",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .combinedClickable(onClick = { expanded = !expanded }, onLongClick = { })
+                .padding(horizontal = 4.dp, vertical = 2.dp)
+        )
+        if (expanded) {
+            sources.forEach { (title, url) ->
+                Text(
+                    text = "· $title\n  $url",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 3,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(top = 2.dp)
+                )
             }
         }
     }

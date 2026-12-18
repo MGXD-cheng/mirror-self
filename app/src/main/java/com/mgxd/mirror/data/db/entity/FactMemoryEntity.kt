@@ -33,7 +33,10 @@ data class FactMemoryEntity(
     var source: String = SOURCE_CHAT,
 
     /** 最近一次编辑时间 */
-    var updatedAt: Long = 0L
+    var updatedAt: Long = 0L,
+
+    /** 被检索命中/引用的累计次数（v2.1：用于记忆检索加分与 UI 展示） */
+    var usedCount: Int = 0
 ) {
     companion object {
         const val TYPE_EVENT = "事件"

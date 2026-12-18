@@ -49,8 +49,9 @@ data class UserProfileEntity(
     var learningEvidence: String = "",  // AI 给出的缺失项/评估依据（换行分隔，供任务卡展示）
     var personaLocked: Boolean = false, // 人格锁定：开启后不学习、不写记忆库、不更新画像
     var lockPin: String = "",           // 隐私锁 PIN（用于删除/重置的二次校验，空=未设置）
-    var speechCorrections: String = "[]", // 口吻纠正记录（JSON 数组：["别用啦","太正式了"]）
-    var chatSummary: String = "",       // 早期对话的滚动摘要（超出上下文窗口时使用）
+    var speechCorrections: String = "[]", // 口吻纠正记录（JSON 数组，元素 {"o":原句,"c":改写,"t":时间戳} 或旧的纯字符串）
+    var speechPatterns: String = "",    // 由 AI 从口吻纠正记录中总结出的说话规律（v2.1）
+    var chatSummary: String = "",       // 早期对话的滚动摘要（超出上下文窗口时使用）（兼容字段，v2.1 起由 chat_summary 表承担）
     var onboardingDone: Boolean = false,
 
     var updatedAt: Long = System.currentTimeMillis()

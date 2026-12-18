@@ -25,21 +25,54 @@ object PromptBuilder {
         currentWeekday: String,
         replyLength: String = "正常",
         relevantFacts: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> = emptyList(),
-        chatSummary: String = ""
+        chatSummary: String = "",
+        /** v2.1：滚动摘要分块（chat_summary 表，最近 2~3 块，顺序为由旧到新） */
+        summaryBlocks: List<String> = emptyList(),
+        /** v2.1：当前时间文本（如 2026-12-18 星期五 14:45），放在动态段，不进前缀缓存 */
+        nowText: String = "",
+        /** v2.1：距上次对话多久（如「距上一条消息已过去 3 天」） */
+        timeGap: String = ""
     ): String {
         val prefix = buildPrefix(profile, todayEvents, currentDate, currentWeekday)
         val historyXml = buildHistoryXml(recentHistory)
         val factsXml = buildRelevantFactsXml(relevantFacts)
-        // 动态部分（记忆 + 长度指令）放在历史之后、用户输入之前（不进入固定前缀，缓存不受影响）
+        // 动态部分（摘要 + 记忆 + 当前时间 + 长度指令）放在历史之后、用户输入之前（不进入固定前缀，缓存不受影响）
         val lengthXml = "<reply_length>${esc(replyLength)}</reply_length>"
-        val summaryXml = if (chatSummary.isBlank()) "" else "<earlier_chat_summary>${esc(chatSummary)}</earlier_chat_summary>"
+        val summaryXml = buildSummariesXml(summaryBlocks, chatSummary)
+        val timeXml = buildTimeXml(nowText, timeGap)
         return """
             $prefix
             $summaryXml
             $historyXml
             $factsXml
+            $timeXml
             $lengthXml
         """.trimIndent()
+    }
+
+    /** 滚动摘要块（v2.1）：分块版 + 兼容旧的单条 chatSummary */
+    private fun buildSummariesXml(blocks: List<String>, legacy: String): String {
+        val list = mutableListOf<String>()
+        if (legacy.isNotBlank()) list += legacy
+        list += blocks.filter { it.isNotBlank() }
+        if (list.isEmpty()) return ""
+        val sb = StringBuilder("<earlier_chat_summaries>\n")
+        list.forEachIndexed { idx, s ->
+            sb.append("  <summary index=\"").append(idx).append("\">")
+                .append(esc(s)).append("</summary>\n")
+        }
+        sb.append("</earlier_chat_summaries>")
+        return sb.toString()
+    }
+
+    /** 当前时间 + 对话时间间隔（v2.1） */
+    private fun buildTimeXml(nowText: String, timeGap: String): String {
+        if (nowText.isBlank() && timeGap.isBlank()) return ""
+        val sb = StringBuilder("<time_context>")
+        if (nowText.isNotBlank()) sb.append("\n  <now>").append(esc(nowText)).append("</now>")
+        if (timeGap.isNotBlank()) sb.append("\n  <gap>").append(esc(timeGap)).append("</gap>")
+        sb.append("\n</time_context>")
+        return sb.toString()
     }
 
     /**
@@ -60,7 +93,15 @@ object PromptBuilder {
         relevantFacts: List<com.mgxd.mirror.data.db.entity.FactMemoryEntity>,
         chatSummary: String,
         imageBase64: String? = null,
-        extraContext: String = ""
+        extraContext: String = "",
+        /** v2.1：滚动摘要分块（chat_summary 表） */
+        summaryBlocks: List<String> = emptyList(),
+        /** v2.1：当前时间文本（给模型的时间感） */
+        nowText: String = "",
+        /** v2.1：距上次对话多久 */
+        timeGap: String = "",
+        /** v2.1：用于生成历史消息时间戳前缀的当前时间（毫秒） */
+        nowMillis: Long = System.currentTimeMillis()
     ): List<com.mgxd.mirror.data.network.ChatMessage> {
         var system = buildSystemPrompt(
             profile = profile,
@@ -70,7 +111,10 @@ object PromptBuilder {
             currentWeekday = currentWeekday,
             replyLength = replyLength,
             relevantFacts = relevantFacts,
-            chatSummary = chatSummary
+            chatSummary = chatSummary,
+            summaryBlocks = summaryBlocks,
+            nowText = nowText,
+            timeGap = timeGap
         )
         // 联网搜索到的补充信息（梗 / 新词）拼在 system 末尾，不影响前缀缓存
         if (extraContext.isNotBlank()) {
@@ -78,10 +122,12 @@ object PromptBuilder {
         }
         val out = mutableListOf<com.mgxd.mirror.data.network.ChatMessage>()
         out += com.mgxd.mirror.data.network.ChatMessage("system", system)
+        // v2.1：每条历史消息前加时间戳，让模型知道这句话是什么时候说的
         history.forEach { msg ->
             val role = if (msg.sender == "user") "user" else "assistant"
             if (msg.content.isNotBlank()) {
-                out += com.mgxd.mirror.data.network.ChatMessage(role, msg.content)
+                val stamp = TimeLabels.messageStamp(msg.timestamp, nowMillis)
+                out += com.mgxd.mirror.data.network.ChatMessage(role, "[$stamp] ${msg.content}")
             }
         }
         // 当前输入：带图片时用多模态数组格式（OpenAI vision 规范）
@@ -165,6 +211,7 @@ object PromptBuilder {
                     <psychology_profile>${esc(buildPsychologyXml(profile.psychologyProfile))}</psychology_profile>
                     ${buildPsychCollection(profile)}
                     <learning_progress>${profile.learningProgress}%</learning_progress>
+                    ${buildSpeechPatternsXml(profile.speechPatterns)}
                     ${buildCorrectionsXml(profile.speechCorrections)}
                 </user_profile>
                 <today_schedule>
@@ -177,8 +224,13 @@ object PromptBuilder {
         """.trimIndent()
     }
 
-    /**
-     * 用户对"说话方式"的纠正记录（条目 14）。
+/** 从口吻纠正里总结出的说话规律（v2.1）：AI 总结，优先级高于单条纠正记录 */
+    private fun buildSpeechPatternsXml(patterns: String): String {
+        if (patterns.isBlank()) return ""
+        return "<speech_patterns>${esc(patterns)}</speech_patterns>"
+    }
+
+    /** 用户对"说话方式"的纠正记录（条目 14）。
      * 用户长按 AI 消息选择「改为我的口吻」后，纠正内容会写入画像并在此生效。
      */
     private fun buildCorrectionsXml(raw: String): String {
@@ -186,8 +238,19 @@ object PromptBuilder {
         val items = try {
             val arr = org.json.JSONArray(raw)
             (0 until arr.length()).mapNotNull { i ->
-                val s = arr.optString(i, "")
-                s.ifBlank { null }
+                // v2.1 新格式：{"o":原句,"c":改写,"t":时间戳}；兼容旧的纯字符串
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    val o = obj.optString("o", "").trim()
+                    val c = obj.optString("c", "").trim()
+                    when {
+                        o.isNotBlank() && c.isNotBlank() -> "「${o.take(40)}」应说成「${c.take(40)}」"
+                        c.isNotBlank() -> c
+                        else -> null
+                    }
+                } else {
+                    arr.optString(i, "").ifBlank { null }
+                }
             }
         } catch (e: Exception) {
             // 兼容旧的纯文本格式（换行/分号分隔）

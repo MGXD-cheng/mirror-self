@@ -73,6 +73,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             put("personaLocked", if (personaLocked) 1 else 0)
             put("lockPin", lockPin)
             put("speechCorrections", speechCorrections)
+            put("speechPatterns", speechPatterns)
             put("chatSummary", chatSummary)
             put("onboardingDone", if (onboardingDone) 1 else 0)
             put("updatedAt", updatedAt)
@@ -108,6 +109,7 @@ class UserProfileDao(private val helper: SQLiteOpenHelper) {
             personaLocked = getIntOr("personaLocked", 0) == 1,
             lockPin = getStringOr("lockPin"),
             speechCorrections = getStringOr("speechCorrections", "[]"),
+            speechPatterns = getStringOr("speechPatterns"),
             chatSummary = getStringOr("chatSummary"),
             onboardingDone = getInt(getColumnIndexOrThrow("onboardingDone")) == 1,
             updatedAt = getLong(getColumnIndexOrThrow("updatedAt"))

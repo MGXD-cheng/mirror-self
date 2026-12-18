@@ -8,7 +8,7 @@
 | 项目 | 值 |
 |---|---|
 | 包名 | `com.mgxd.mirror` |
-| 版本 | 2.0.9（versionCode 20） |
+| 版本 | 2.1.0（versionCode 21） |
 | 平台 | Android 7.0+（minSdk 24），targetSdk 35 |
 | 构建产物 | `/sdcard/Download/自己_v{version}.apk` |
 
@@ -24,6 +24,54 @@
 - 长按消息删除；长按 AI 消息可「改为我的口吻」让 ta 学习
 - 支持发送图片（`ImageUtil` 压缩）
 - 顶部状态条显示「正在输入中…」，右上角显示在线状态（有网即在线）
+- **思考模式**（v2.1，默认开）：`thinking={"type":"enabled"}`，思考预览显示在顶部（2 行）
+- **DeepSeek 服务端联网搜索**（v2.1，默认开）：声明 `deepseek_web_search`
+  - 思考开 = 深度思考搜索；思考关 = 普通联网搜索；模型自行判断是否搜索
+  - 搜索过程显示「正在搜索：xxx」；回答的引用来源挂在消息上（可展开「参考 N 篇」）
+  - 仅 `deepseek-flash` 生效；旧 DuckDuckGo `WebSearch` 保留作为非 DeepSeek 模型降级
+
+### 上下文与记忆（v2.1）
+
+**分层上下文（`ContextAssembler`）**——按 token 预算分配：
+
+| 层 | 内容 | 预算 |
+|---|---|---|
+| L1 稳定前缀 | 角色 / 风格 / 画像 / 日程（永不变，命中缓存） | 固定 |
+| L2 滚动摘要 | `chat_summary` 最近 3 块 | 10%，上限 800 |
+| L3 长期记忆 | 相关 fact | 15%，上限 600 |
+| L4 近期对话 | 带时间戳的真实消息 | 占剩余 |
+| L5 当前输入 | 用户这句话 + 回复预留 + 安全余量 | 固定 |
+
+- 总预算默认 **32000 tokens**（设置页可改）；放得下就一条不丢，超出从最旧的消息开始丢
+- **对话时间**：每条历史消息前注入 `[今天 22:45]` / `[昨天 09:12]` / `[12月16日 08:30]`；
+  system 动态段带 `<time_context>`（当前时间 + 距上一条消息多久）
+- **记忆检索（`MemoryRetriever`）**：`score = 重要度×1.0 + 相关度×3.0 + 新鲜度×1.5 + 命中次数加成`
+  - 相关度 = 字符二元组重合率 + 画像兴趣/口头禅命中；新鲜度 = `exp(-天数/30)`
+  - 候选池 100 条，按 600 token 预算截断；过滤纯问句/过短等垃圾记忆
+  - 命中后回写 `lastUsedAt` 与 `usedCount`
+- **滚动摘要**：历史超出预算时，后台把最旧的对话压成结构化摘要块（话题/事实/情绪/未完结），
+  存进 `chat_summary` 表，下次请求以 `<earlier_chat_summaries>` 注入
+- **token 估算（`TokenEstimator`）**：CJK≈1/字、ASCII≈4 字符/token
+
+### 用量与费用（v2.1）
+
+- 每次 AI 调用（聊天 / 摘要 / 日记 / 记忆整理…）的 `usage` 全部落库 `usage_log`
+- 字段：模型、来源、`prompt_cache_hit_tokens`、`prompt_cache_miss_tokens`、输出、思考 tokens、搜索次数、估算费用
+- 设置页「用量统计」：今日 / 近 7 天 / 累计 的 **缓存命中率**、tokens、**费用**，可刷新、清空
+- 计价（`DeepSeekPricing`，元/百万 tokens）：
+
+| 模型 | 空闲时段 | 高峰时段 |
+|---|---|---|
+| deepseek-flash | 0.02 / 1 / 4 | 0.04 / 2 / 8 |
+| deepseek-v4-pro | 0.15 / 4.5 / 13.5 | 0.30 / 9 / 27 |
+
+  高峰 = 北京时间工作日 9:00-12:00、14:00-18:00，其余（含周末）空闲半价；设置页可填自定义计价覆盖
+
+### 口吻纠正与规律（v2.1）
+
+- 「改为我的口吻」记录为结构化 JSON：`{"o":原句,"c":改写,"t":时间戳}`，最多 60 条
+- 纠正 ≥ 3 条时 AI 自动归纳 `speechPatterns`（3~6 条说话规律，短句）
+- 提示词注入 `<speech_patterns>` + `<speech_corrections>`
 
 ### 记忆
 - **事实记忆**（`fact_memory`）：从对话中抽取的关于你的事实，按类型归类（`FactExtractor` / `FactFields`）
@@ -69,7 +117,7 @@
 |---|---|
 | 语言 / UI | Kotlin 2.3.10 + Jetpack Compose（BOM 2026.01.01）+ Material 3 |
 | 构建 | AGP 9.0.0 / Gradle 9.1.0 / JDK 17 |
-| 本地存储 | 手写 SQLite（`SQLiteOpenHelper`），无 Room，`mirror.db` **v7** |
+| 本地存储 | 手写 SQLite（`SQLiteOpenHelper`），无 Room，`mirror.db` **v8** |
 | 网络 | Retrofit 2.9 + OkHttp 4.12 + Gson |
 | 异步 | Coroutines 1.7.3 + StateFlow |
 | 后台任务 | WorkManager 2.9 |
@@ -138,8 +186,8 @@ chmod +x ./setup_android_env.sh
 ### 打包 Release
 
 ```bash
-./build_release.sh 2.0.9
-# → /sdcard/Download/自己_v2.0.9.apk
+./build_release.sh 2.1.0
+# → /sdcard/Download/自己_v2.1.0.apk
 ```
 
 脚本流程：
@@ -164,17 +212,19 @@ chmod +x ./setup_android_env.sh
 
 ## 数据库
 
-`mirror.db`，当前 **v7**，7 张表：
+`mirror.db`，当前 **v8**，9 张表：
 
 | 表 | 用途 |
 |---|---|
-| `user_profile` | 画像、学习进度、人格锁、PIN、`mirrorName` |
+| `user_profile` | 画像、学习进度、人格锁、PIN、`mirrorName`、`speechPatterns`（v2.1） |
 | `schedule_event` | 日程条目 |
-| `chat_message` | 聊天消息（含访客 `guest` / `guest_mirror`） |
-| `api_config` | AI 接口地址与加密后的 Key |
-| `fact_memory` | 事实记忆 |
+| `chat_message` | 聊天消息（含访客 `guest` / `guest_mirror`）；v2.1 加 `sourcesJson`（联网引用） |
+| `api_config` | AI 接口地址与加密后的 Key；v2.1 加思考/搜索/预算/计价字段 |
+| `fact_memory` | 事实记忆；v2.1 加 `usedCount` |
 | `entity_ask` | 实体追问记录 |
-| `diary_entry` | AI 日记 |
+| `diary_entry` | AI 日记（v2.1 起为镜像口吻） |
+| `usage_log` | **v2.1** AI 用量：缓存命中/未命中/输出/思考 tokens、搜索次数、费用 |
+| `chat_summary` | **v2.1** 滚动摘要块：消息区间 + 内容 |
 
 结构维护约定：
 

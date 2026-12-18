@@ -138,8 +138,11 @@ class FactMemoryDao(private val helper: SQLiteOpenHelper) {
     }
 
     suspend fun markUsed(id: Long, ts: Long = System.currentTimeMillis()) = withContext(Dispatchers.IO) {
-        val values = ContentValues().apply { put("lastUsedAt", ts) }
-        helper.writableDatabase.update("fact_memory", values, "id = ?", arrayOf(id.toString()))
+        // v2.1：命中次数一并累加，供记忆检索加分
+        helper.writableDatabase.execSQL(
+            "UPDATE fact_memory SET lastUsedAt = ?, usedCount = usedCount + 1 WHERE id = ?",
+            arrayOf(ts.toString(), id.toString())
+        )
     }
 
     suspend fun markCompleted(id: Long) = withContext(Dispatchers.IO) {
@@ -211,6 +214,7 @@ class FactMemoryDao(private val helper: SQLiteOpenHelper) {
             put("status", status)
             put("eventDate", eventDate)
             put("isCompleted", if (isCompleted) 1 else 0)
+            put("usedCount", usedCount)
         }
     }
 
@@ -228,7 +232,8 @@ class FactMemoryDao(private val helper: SQLiteOpenHelper) {
             isCompleted = getIntOr("isCompleted", 0) == 1,
             fields = getStringOr("fields", "{}"),
             source = getStringOr("source", FactMemoryEntity.SOURCE_CHAT),
-            updatedAt = getLongOr("updatedAt", 0L)
+            updatedAt = getLongOr("updatedAt", 0L),
+            usedCount = getIntOr("usedCount", 0)
         )
     }
 

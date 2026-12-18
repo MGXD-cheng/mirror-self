@@ -58,6 +58,13 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
     var maxTokens by remember { mutableStateOf(config.maxTokens.toString()) }
     var temperature by remember { mutableStateOf(config.temperature.toString()) }
     var enableFallback by remember { mutableStateOf(config.enableFallback) }
+    // ---- v2.1 新增草稿 ----
+    var thinkingEnabled by remember { mutableStateOf(config.thinkingEnabled) }
+    var webSearchEnabled by remember { mutableStateOf(config.webSearchEnabled) }
+    var contextBudget by remember { mutableStateOf(config.contextBudget.toString()) }
+    var priceHit by remember { mutableStateOf(if (config.priceHit > 0f) config.priceHit.toString() else "") }
+    var priceMiss by remember { mutableStateOf(if (config.priceMiss > 0f) config.priceMiss.toString() else "") }
+    var priceOut by remember { mutableStateOf(if (config.priceOut > 0f) config.priceOut.toString() else "") }
 
     // 配置加载后同步到表单
     androidx.compose.runtime.LaunchedEffect(config) {
@@ -67,7 +74,19 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
         maxTokens = config.maxTokens.toString()
         temperature = config.temperature.toString()
         enableFallback = config.enableFallback
+        thinkingEnabled = config.thinkingEnabled
+        webSearchEnabled = config.webSearchEnabled
+        contextBudget = config.contextBudget.toString()
+        priceHit = if (config.priceHit > 0f) config.priceHit.toString() else ""
+        priceMiss = if (config.priceMiss > 0f) config.priceMiss.toString() else ""
+        priceOut = if (config.priceOut > 0f) config.priceOut.toString() else ""
     }
+
+    // v2.1：用量统计（进入设置页时刷新）
+    androidx.compose.runtime.LaunchedEffect(Unit) { viewModel.loadUsageStats() }
+    val usageToday by viewModel.usageToday.collectAsStateWithLifecycle()
+    val usageWeek by viewModel.usageWeek.collectAsStateWithLifecycle()
+    val usageAll by viewModel.usageAll.collectAsStateWithLifecycle()
 
     Column(
         modifier = modifier
@@ -126,6 +145,24 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
 
         Spacer(Modifier.height(12.dp))
 
+        // v2.1：上下文 token 预算
+        OutlinedTextField(
+            value = contextBudget,
+            onValueChange = { contextBudget = it.filter { c -> c.isDigit() }.take(7) },
+            label = { Text("上下文预算（tokens，默认 32000）") },
+            placeholder = { Text("32000") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth()
+        )
+        Text(
+            text = "一次请求最多带多少上下文。系统会自动分配：画像 > 摘要 > 记忆 > 近期对话；超出时丢弃最早的消息并滚动摘要",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(top = 2.dp)
+        )
+
+        Spacer(Modifier.height(12.dp))
+
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically
@@ -160,6 +197,92 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             )
         }
 
+        Spacer(Modifier.height(16.dp))
+
+        // ---- v2.1：思考模式 ----
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "思考模式",
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+                Text(
+                    "开启后模型先思考再回答（reasoning_content）。仅 DeepSeek 模型生效，耗 token 更多",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = thinkingEnabled,
+                onCheckedChange = { thinkingEnabled = it }
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // ---- v2.1：联网搜索（DeepSeek 服务端工具） ----
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    "联网搜索（DeepSeek 服务端）",
+                    fontWeight = androidx.compose.ui.text.font.FontWeight.Medium
+                )
+                Text(
+                    "声明 deepseek_web_search：思考开=深度思考搜索，思考关=普通联网搜索；是否搜由模型判断。需模型为 deepseek-flash。工具本身不计费，只算 token",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Switch(
+                checked = webSearchEnabled,
+                onCheckedChange = { webSearchEnabled = it }
+            )
+        }
+
+        Spacer(Modifier.height(16.dp))
+
+        // ---- v2.1：自定义计价 ----
+        Text(
+            text = "自定义计价（元 / 百万 tokens，留空＝DeepSeek 官方价）",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(4.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            OutlinedTextField(
+                value = priceHit,
+                onValueChange = { priceHit = it.filter { c -> c.isDigit() || c == '.' }.take(6) },
+                label = { Text("缓存命中") },
+                placeholder = { Text("官方") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            OutlinedTextField(
+                value = priceMiss,
+                onValueChange = { priceMiss = it.filter { c -> c.isDigit() || c == '.' }.take(6) },
+                label = { Text("未命中") },
+                placeholder = { Text("官方") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(Modifier.width(8.dp))
+            OutlinedTextField(
+                value = priceOut,
+                onValueChange = { priceOut = it.filter { c -> c.isDigit() || c == '.' }.take(6) },
+                label = { Text("输出") },
+                placeholder = { Text("官方") },
+                singleLine = true,
+                modifier = Modifier.weight(1f)
+            )
+        }
+
         Spacer(Modifier.height(24.dp))
 
         Button(
@@ -171,7 +294,13 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
                     maxTokens = maxTokens.toIntOrNull() ?: 1024,
                     temperature = temperature.toFloatOrNull() ?: 0.8f,
                     enableFallback = enableFallback,
-                    visionModel = visionModel
+                    visionModel = visionModel,
+                    thinkingEnabled = thinkingEnabled,
+                    webSearchEnabled = webSearchEnabled,
+                    contextBudget = contextBudget.toIntOrNull() ?: 32000,
+                    priceHit = priceHit.toFloatOrNull() ?: 0f,
+                    priceMiss = priceMiss.toFloatOrNull() ?: 0f,
+                    priceOut = priceOut.toFloatOrNull() ?: 0f
                 )
                 Toast.makeText(
                     context,
@@ -182,6 +311,41 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             modifier = Modifier.fillMaxWidth()
         ) {
             Text("保存配置")
+        }
+
+        Spacer(Modifier.height(24.dp))
+
+        // ---- v2.1：用量统计（缓存命中率 / 消费） ----
+        Text(
+            text = "用量统计（DeepSeek）",
+            style = MaterialTheme.typography.titleMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Spacer(Modifier.height(4.dp))
+        Text(
+            text = "按每次请求返回的 usage 统计；费用按 DeepSeek 官方价（高峰/空闲自动区分）估算",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            UsageStatCard("今日", usageToday, Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            UsageStatCard("近 7 天", usageWeek, Modifier.weight(1f))
+            Spacer(Modifier.width(8.dp))
+            UsageStatCard("累计", usageAll, Modifier.weight(1f))
+        }
+        Spacer(Modifier.height(8.dp))
+        Row(modifier = Modifier.fillMaxWidth()) {
+            Button(
+                onClick = { viewModel.loadUsageStats() },
+                modifier = Modifier.weight(1f)
+            ) { Text("刷新统计") }
+            Spacer(Modifier.width(8.dp))
+            Button(
+                onClick = { viewModel.clearUsageStats() },
+                modifier = Modifier.weight(1f)
+            ) { Text("清空统计") }
         }
 
         Spacer(Modifier.height(24.dp))
@@ -531,4 +695,51 @@ fun SettingsScreen(viewModel: MainViewModel, modifier: Modifier = Modifier) {
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
     }
+}
+
+/** v2.1：用量统计卡片 */
+@Composable
+private fun UsageStatCard(
+    title: String,
+    totals: com.mgxd.mirror.data.db.dao.UsageTotals,
+    modifier: Modifier = Modifier
+) {
+    Column(modifier = modifier.padding(4.dp)) {
+        Text(
+            text = title,
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary
+        )
+        Text(
+            text = fmtCost(totals.cost),
+            style = MaterialTheme.typography.titleSmall
+        )
+        Text(
+            text = "命中率 ${"%.0f".format(totals.hitRate * 100)}%",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = "入 ${fmtTokens(totals.promptTokens)} / 出 ${fmtTokens(totals.outTokens)}",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Text(
+            text = if (totals.searchCount > 0) "${totals.calls} 次 · 搜 ${totals.searchCount}" else "${totals.calls} 次调用",
+            style = MaterialTheme.typography.labelSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+    }
+}
+
+private fun fmtTokens(n: Long): String = when {
+    n >= 10_000 -> "%.1f万".format(n / 10000.0)
+    n >= 1_000 -> "%.1fk".format(n / 1000.0)
+    else -> n.toString()
+}
+
+private fun fmtCost(c: Double): String = when {
+    c >= 1.0 -> "¥%.2f".format(c)
+    c >= 0.01 -> "¥%.4f".format(c)
+    else -> "¥%.5f".format(c)
 }

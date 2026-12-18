@@ -12,7 +12,11 @@ import com.mgxd.mirror.data.network.ApiHttpException
 import com.mgxd.mirror.data.network.ApiKeyMissingException
 import com.mgxd.mirror.domain.ActiveGreetings
 import com.mgxd.mirror.domain.ActiveMessenger
+import com.mgxd.mirror.domain.ContextAssembler
 import com.mgxd.mirror.domain.EntityCuriosity
+import com.mgxd.mirror.domain.MemoryRetriever
+import com.mgxd.mirror.domain.TimeLabels
+import com.mgxd.mirror.domain.TokenEstimator
 import com.mgxd.mirror.domain.FactExtractor
 import com.mgxd.mirror.domain.FallbackReplies
 import com.mgxd.mirror.domain.ProfileAnalyzer
@@ -23,6 +27,7 @@ import com.mgxd.mirror.util.NetworkMonitor
 import com.mgxd.mirror.util.SensitiveDataMasker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
@@ -66,6 +71,41 @@ class MirrorRepository(context: Context) {
 
     private val dateFmt: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyy-MM-dd")
     private val weekdayNames = listOf("", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六", "星期日")
+
+    init {
+        // v2.1：任何一次 AI 调用的 usage 都落库（缓存命中率 / 消费统计）
+        aiRepository.usageListener = { info ->
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    val cfg = db.apiConfigDao.getConfig()
+                    val ts = System.currentTimeMillis()
+                    val cost = com.mgxd.mirror.domain.DeepSeekPricing.cost(
+                        model = info.model,
+                        ts = ts,
+                        hitTokens = info.hitTokens,
+                        missTokens = info.missTokens,
+                        outTokens = info.outTokens,
+                        customHit = cfg?.priceHit ?: 0f,
+                        customMiss = cfg?.priceMiss ?: 0f,
+                        customOut = cfg?.priceOut ?: 0f
+                    )
+                    db.usageLogDao.insert(
+                        com.mgxd.mirror.data.db.entity.UsageLogEntity(
+                            ts = ts,
+                            model = info.model,
+                            source = info.source,
+                            hitTokens = info.hitTokens,
+                            missTokens = info.missTokens,
+                            outTokens = info.outTokens,
+                            reasoningTokens = info.reasoningTokens,
+                            searchCount = info.searchCount,
+                            cost = cost
+                        )
+                    )
+                }
+            }
+        }
+    }
 
     // ---------- 用户画像 ----------
 
@@ -248,7 +288,9 @@ class MirrorRepository(context: Context) {
     suspend fun sendUserMessage(
         userInput: String,
         imagePath: String = "",
-        onDelta: (String) -> Unit = {}
+        onDelta: (String) -> Unit = {},
+        onThinkingDelta: ((String) -> Unit)? = null,
+        onSearchEvent: ((String) -> Unit)? = null
     ): ChatSendResult = withContext(Dispatchers.IO) {
         val profile0 = getProfile()
         val online = NetworkMonitor.isOnline(appContext)
@@ -273,50 +315,101 @@ class MirrorRepository(context: Context) {
             }
         }
 
-        // 3. 构建消息（system + 动态长度的真实历史 + 当前输入）
+        // 3. 分层上下文组装（v2.1）
         val profile = getProfile()
         val now = LocalDate.now()
         val events = runCatching { ensureScheduleForDate(now) }.getOrDefault(emptyList())
-        val contextTurns = pickContextTurns(userInput)
-        val history = getRecentMessages(contextTurns * 2).map { m ->
+        val config = getApiConfig()
+        val budget = config.contextBudget.takeIf { it > 0 } ?: 32000
+        val nowMs = System.currentTimeMillis()
+
+        // 3.1 记忆检索：评分排序 + token 预算（替代硬编码关键词 + 固定 4 条）
+        val relevantFacts = relevantFactsFor(userInput, profile, budget, nowMs)
+
+        // 3.2 滚动摘要块（最近 3 块，按摘要预算截断）
+        val summaryEntities = runCatching { db.chatSummaryDao.getRecent(3) }.getOrDefault(emptyList())
+        val summaryBlocks = ContextAssembler.pickSummaries(
+            summaryEntities.map { it.content },
+            ContextAssembler.summaryBudget(budget)
+        )
+
+        // 3.3 时间上下文：当前时间 + 距上一条对话多久
+        val nowText = TimeLabels.nowText(nowMs)
+        val allHistory = getRecentMessages(HISTORY_CANDIDATE_LIMIT).map { m ->
             m.copy(content = SensitiveDataMasker.mask(m.content))
         }
-        val relevantFacts = relevantFactsFor(userInput)
-        // 图片消息（条目 1）：本地文件 → base64，交给视觉模型
+        // 上一条「对话」消息（排除刚落的这条用户消息），用于"距上次对话多久"
+        val prevMsgTs = allHistory.lastOrNull { it.id != userMsg.id && it.timestamp < userMsg.timestamp }?.timestamp ?: 0L
+        val timeGap = TimeLabels.gapText(prevMsgTs, nowMs)
+
+        // 3.4 图片 → base64；梗/新词 → 旧降级链（DuckDuckGo，非 DeepSeek 或搜索关闭时可用）
         val imageBase64 = if (imagePath.isNotBlank()) {
             com.mgxd.mirror.util.ImageUtil.toBase64(imagePath)
         } else null
-        // 遇到不认识的梗 / 新词时联网查一下（条目 16）；失败不影响回复
         val webContext = if (!profile.personaLocked) {
             runCatching { searchUnknownTerm(userInput) }.getOrDefault("")
         } else ""
+
+        val replyLength = pickReplyLength()
+        val maskedInput = SensitiveDataMasker.mask(userInput)
+
+        // 3.5 先估算"不装历史"时的 system 占用，剩下的 token 才是历史可用预算
+        val baseMessages = PromptBuilder.buildMessages(
+            profile = profile,
+            todayEvents = events,
+            history = emptyList(),
+            currentInput = maskedInput,
+            currentDate = now.format(dateFmt),
+            currentWeekday = weekdayNames[now.dayOfWeek.value],
+            replyLength = replyLength,
+            relevantFacts = relevantFacts,
+            chatSummary = profile.chatSummary,
+            imageBase64 = null,
+            extraContext = webContext,
+            summaryBlocks = summaryBlocks,
+            nowText = nowText,
+            timeGap = timeGap,
+            nowMillis = nowMs
+        )
+        val baseTokens = TokenEstimator.estimateMessages(baseMessages.map { it.text() })
+        val availableForHistory = budget - baseTokens
+            - ContextAssembler.REPLY_RESERVE_TOKENS - ContextAssembler.SAFETY_TOKENS
+        val (history, droppedCount) = ContextAssembler.pickHistory(allHistory, availableForHistory)
 
         val messages = PromptBuilder.buildMessages(
             profile = profile,
             todayEvents = events,
             history = history,
-            currentInput = SensitiveDataMasker.mask(userInput),
+            currentInput = maskedInput,
             currentDate = now.format(dateFmt),
             currentWeekday = weekdayNames[now.dayOfWeek.value],
-            replyLength = pickReplyLength(),
+            replyLength = replyLength,
             relevantFacts = relevantFacts,
             chatSummary = profile.chatSummary,
             imageBase64 = imageBase64,
-            extraContext = webContext
+            extraContext = webContext,
+            summaryBlocks = summaryBlocks,
+            nowText = nowText,
+            timeGap = timeGap,
+            nowMillis = nowMs
         )
 
         // 4. 流式调用（用过滤器挡住 [[PSYCH:...]] 标记，界面看不到）
         val markerFilter = com.mgxd.mirror.util.StreamMarkerFilter()
-        val reply = try {
-            val config = getApiConfig()
+        val streamResult = try {
             aiRepository.chatStream(
                 config = config,
                 messages = messages,
                 useVision = imagePath.isNotBlank(),
+                usageTag = com.mgxd.mirror.data.db.entity.UsageLogEntity.SOURCE_CHAT,
+                enableThinking = config.thinkingEnabled,
+                enableWebSearch = config.webSearchEnabled,
                 onDelta = { delta ->
                     val safe = markerFilter.feed(delta)
                     if (safe.isNotEmpty()) onDelta(safe)
-                }
+                },
+                onThinkingDelta = onThinkingDelta,
+                onSearchEvent = onSearchEvent
             )
         } catch (e: Exception) {
             db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
@@ -331,6 +424,7 @@ class MirrorRepository(context: Context) {
             }
             return@withContext ChatSendResult(false, msg, needRetry = true)
         }
+        val reply = streamResult.text
 
         // 5. 解析心理学回写标记 → 写库；然后清洗正文再逐句落库
         val psychMarkers = com.mgxd.mirror.util.PsychMarkerParser.parse(reply)
@@ -346,11 +440,32 @@ class MirrorRepository(context: Context) {
             db.chatMessageDao.markStatus(userMsg.id, ChatMessageEntity.STATUS_FAILED)
             return@withContext ChatSendResult(false, "另一个我没说话，重发试试？", needRetry = true)
         }
+        // v2.1：联网搜索的引用来源，挂在本次回复的第一条消息上
+        val sourcesJson = if (streamResult.sources.isEmpty()) "" else {
+            val arr = org.json.JSONArray()
+            streamResult.sources.take(6).forEach { s ->
+                arr.put(org.json.JSONObject().apply {
+                    put("title", s.title.take(120))
+                    put("url", s.url)
+                })
+            }
+            arr.toString()
+        }
         val sentences = splitSentences(cleanReply)
         var ts = System.currentTimeMillis()
-        sentences.forEach { sentence ->
-            saveMessage("mirror", sentence, ts)
+        sentences.forEachIndexed { index, sentence ->
+            val saved = saveMessage("mirror", sentence, ts)
+            if (index == 0 && sourcesJson.isNotEmpty()) {
+                runCatching { db.chatMessageDao.updateSources(saved.id, sourcesJson) }
+            }
             ts += 1
+        }
+
+        // 5.5 历史被挤出预算时，后台把更早的对话滚成摘要（不阻塞当前回复）
+        if (droppedCount > 0) {
+            kotlinx.coroutines.CoroutineScope(Dispatchers.IO).launch {
+                runCatching { maybeRollingSummarize(budget) }
+            }
         }
 
         // 6. 由 AI 自行判断是否需要追问（条目 19）：人格锁定 / 追问关闭时跳过
@@ -878,18 +993,224 @@ class MirrorRepository(context: Context) {
         }
     }
 
-    /** 构建与当前对话相关的记忆（最多 4 条，供 AI 自然引用） */
-    private suspend fun relevantFactsFor(userInput: String): List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> {
-        val all = db.factMemoryDao.getActive(30)
+    /**
+     * v2.1：记忆检索（评分排序 + token 预算），替代旧的 17 个硬编码关键词 + 固定 4 条。
+     * score = 重要度×1.0 + 相关度×3.0 + 新鲜度×1.5 + 命中次数加成（见 [MemoryRetriever]）
+     * 候选池 100 条 active 记忆，注入预算 600 token。
+     */
+    private suspend fun relevantFactsFor(
+        userInput: String,
+        profile: UserProfileEntity,
+        totalBudget: Int,
+        nowMs: Long
+    ): List<com.mgxd.mirror.data.db.entity.FactMemoryEntity> {
+        val all = runCatching { db.factMemoryDao.getActive(100) }.getOrDefault(emptyList())
         if (all.isEmpty()) return emptyList()
-        // 关键词命中优先，其次高重要度
-        val keywords = listOf("吃", "睡", "玩", "游戏", "工作", "学", "考试", "朋友", "累", "烦", "计划", "去", "买", "减肥", "运动", "音乐", "电影")
-        val matched = all.filter { f -> keywords.any { userInput.contains(it) && f.content.contains(it) } }
-        val picked = (matched + all.sortedByDescending { it.importance })
-            .distinctBy { it.id }
-            .take(4)
-        picked.forEach { db.factMemoryDao.markUsed(it.id) }
+        val picked = MemoryRetriever.retrieve(
+            candidates = all,
+            userInput = userInput,
+            profile = profile,
+            now = nowMs,
+            tokenBudget = ContextAssembler.factsBudget(totalBudget)
+        )
+        picked.forEach { db.factMemoryDao.markUsed(it.id, nowMs) }
         return picked
+    }
+
+    /**
+     * v2.1：滚动摘要。当近期对话超出预算被挤出时，把最旧的对话压成结构化摘要存进 chat_summary。
+     *
+     * 规则：
+     * - 只摘要「上一次摘要之后」的消息
+     * - 至少积攒 40 条才做，保留最新 20 条留作近期上下文
+     * - 单次最多摘要 60 条，避免请求过大
+     * - 失败静默（不影响聊天）
+     */
+    suspend fun maybeRollingSummarize(totalBudget: Int) = withContext(Dispatchers.IO) {
+        val profile = getProfile()
+        if (profile.personaLocked) return@withContext
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) return@withContext
+
+        val latest = runCatching { db.chatSummaryDao.getLatest() }.getOrNull()
+        val fromTs = latest?.toTs ?: 0L
+        val msgs = runCatching { db.chatMessageDao.getRangeAsc(fromTs, Long.MAX_VALUE, 200) }
+            .getOrDefault(emptyList())
+            .filter { it.timestamp > fromTs }
+        if (msgs.size < 40) return@withContext
+
+        // 保留最新 20 条作为近期对话，其余参与摘要（最多 60 条）
+        val candidates = msgs.dropLast(20)
+        val target = if (candidates.size > 60) candidates.take(60) else candidates
+        if (target.isEmpty()) return@withContext
+
+        val convo = target.joinToString("\n") { m ->
+            val who = if (m.sender == "user") "我" else "镜像"
+            val stamp = TimeLabels.messageStamp(m.timestamp)
+            "[$stamp] $who：${SensitiveDataMasker.mask(m.content).take(100)}"
+        }.take(6000)
+
+        val prompt = """
+            你是一段对话的摘要助手。请把下面这段「用户与他的数字镜像」的旧聊天压缩成结构化摘要。
+
+            要求（120~260 字，用换行分 4 行，每行以 · 开头）：
+            · 话题：聊了哪些事
+            · 事实：对话里出现过的、值得长期记住的信息（人名、地点、计划、喜好、身体状况等）
+            · 情绪：用户这几轮的情绪状态
+            · 未完结：提到但还没聊完/需要以后跟进的事
+            只输出这 4 行，不要解释，不要加标题。
+        """.trimIndent()
+
+        val summary = try {
+            aiRepository.chat(
+                config = config,
+                systemPrompt = prompt,
+                userInput = convo,
+                usageTag = com.mgxd.mirror.data.db.entity.UsageLogEntity.SOURCE_SUMMARY
+            )
+        } catch (e: Exception) {
+            return@withContext
+        }.trim()
+        if (summary.isBlank()) return@withContext
+
+        val first = target.first()
+        val last = target.last()
+        runCatching {
+            db.chatSummaryDao.insert(
+                com.mgxd.mirror.data.db.entity.ChatSummaryEntity(
+                    fromMsgId = first.id,
+                    toMsgId = last.id,
+                    fromTs = first.timestamp,
+                    toTs = last.timestamp,
+                    content = summary.take(800),
+                    msgCount = target.size,
+                    createdAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    // ---------- 口吻纠正记录 & 规律总结（v2.1，用户追加需求） ----------
+
+    /**
+     * 记录一条「改为我的口吻」纠正：{"o":原句,"c":改写,"t":时间戳}。
+     * 兼容旧格式（纯字符串数组），最多保留最近 60 条。
+     * @return 规范化后的 JSON 数组字符串
+     */
+    fun appendSpeechCorrection(profile: UserProfileEntity, original: String, corrected: String): String {
+        val list = mutableListOf<org.json.JSONObject>()
+        try {
+            val arr = org.json.JSONArray(profile.speechCorrections)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    list += obj
+                } else {
+                    val s = arr.optString(i, "")
+                    if (s.isNotBlank()) {
+                        list += org.json.JSONObject().apply {
+                            put("o", "")
+                            put("c", s)
+                            put("t", 0L)
+                        }
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            // 旧格式：换行/分号分隔
+            profile.speechCorrections.split('\n', ';').map { it.trim() }.filter { it.isNotBlank() }.forEach {
+                list += org.json.JSONObject().apply {
+                    put("o", "")
+                    put("c", it)
+                    put("t", 0L)
+                }
+            }
+        }
+        val dup = list.any { it.optString("o") == original.trim() && it.optString("c") == corrected.trim() }
+        if (!dup) {
+            list += org.json.JSONObject().apply {
+                put("o", original.trim().take(200))
+                put("c", corrected.trim().take(200))
+                put("t", System.currentTimeMillis())
+            }
+        }
+        return org.json.JSONArray(list.takeLast(60)).toString()
+    }
+
+    /**
+     * 保存口吻纠正（记录 + 触发规律总结）。
+     */
+    suspend fun recordSpeechCorrection(original: String, corrected: String) {
+        val p = getProfile()
+        p.speechCorrections = appendSpeechCorrection(p, original, corrected)
+        p.updatedAt = System.currentTimeMillis()
+        db.userProfileDao.upsert(p)
+        // 只要有 ≥3 条纠正记录，就让 AI 归纳一次说话规律（失败不影响保存）
+        runCatching {
+            val n = org.json.JSONArray(p.speechCorrections).length()
+            if (n >= 3) summarizeSpeechPatterns()
+        }
+    }
+
+    /**
+     * 让 AI 从全部口吻纠正里归纳「用户说话方式的规律」，写入 profile.speechPatterns。
+     *
+     * 输出 4~6 条短句规律（如「不用句号，用空格断句」「少用书面词」「喜欢用 ho」），
+     * 之后每次请求都会作为 <speech_patterns> 注入提示词。
+     */
+    suspend fun summarizeSpeechPatterns(): String = withContext(Dispatchers.IO) {
+        val p = getProfile()
+        val list = mutableListOf<String>()
+        try {
+            val arr = org.json.JSONArray(p.speechCorrections)
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i)
+                if (obj != null) {
+                    val o = obj.optString("o", "").trim()
+                    val c = obj.optString("c", "").trim()
+                    if (c.isNotBlank()) list += if (o.isNotBlank()) "原句：$o → 应说：$c" else "应说：$c"
+                } else {
+                    val s = arr.optString(i, "")
+                    if (s.isNotBlank()) list += s
+                }
+            }
+        } catch (e: Exception) {
+            // ignore
+        }
+        if (list.isEmpty()) return@withContext p.speechPatterns
+
+        val config = getApiConfig()
+        if (config.apiKeyEncrypted.isEmpty() || !NetworkMonitor.isOnline(appContext)) {
+            return@withContext p.speechPatterns
+        }
+
+        val prompt = """
+            你在帮用户总结「ta 自己的说话方式」。下面是用户对 AI 回复的口吻纠正记录（「原句」是 AI 说的，改成「应说」是用户本人的说法）。
+            请归纳出用户说话方式的规律，输出 3~6 条短句，每条以「- 」开头，每条不超过 30 字。
+            关注点：语气词、字词偏好、句式长短、标点习惯、口头禅、是否用 emoji、称呼方式等。
+            只输出这 3~6 条，不要解释，不要复述具体例子。
+        """.trimIndent()
+        val input = "画像里的语言风格：${p.languageStyle.ifBlank { "未填" }}\n\n纠正记录：\n" +
+            list.takeLast(30).joinToString("\n").take(4000)
+
+        val out = try {
+            aiRepository.chat(
+                config = config,
+                systemPrompt = prompt,
+                userInput = input,
+                usageTag = com.mgxd.mirror.data.db.entity.UsageLogEntity.SOURCE_PROFILE
+            )
+        } catch (e: Exception) {
+            return@withContext p.speechPatterns
+        }.trim()
+        if (out.isBlank()) return@withContext p.speechPatterns
+
+        val updated = getProfile().apply {
+            speechPatterns = out.take(600)
+            updatedAt = System.currentTimeMillis()
+        }
+        db.userProfileDao.upsert(updated)
+        out
     }
 
     // ---------- 未知名词联网搜索（条目 16） ----------
@@ -1066,23 +1387,32 @@ class MirrorRepository(context: Context) {
             }
 
             val profile = getProfile()
+            val mirrorName = profile.mirrorName.ifBlank { "数字镜像" }
             val convo = msgs.joinToString("\n") { m ->
-                val who = if (m.sender == "user") "我" else "镜像"
+                // v2.1：日记是"镜像"写的，所以本人发言记作"ta"，镜像发言记作"我"
+                val who = if (m.sender == "user") "ta" else "我（镜像）"
                 "$who：${SensitiveDataMasker.mask(m.content).take(120)}"
             }.take(4000)
 
             val prompt = """
-                你是用户的数字镜像。请用**用户本人第一人称「我」**的口吻，写这一天的日记。
+                你是「$mirrorName」，用户的数字镜像——就是手机里的那个"另一个 ta"。
+                请以**你自己（镜像）的第一人称「我」**来写这一天的日记：对话里的用户是「ta」，不是「我」。
 
                 要求：
                 - 120~200 字，3~5 句话，像真的日记，不要分点罗列
-                - 包含：今天主要发生了什么、心情怎么变化、有什么值得记住的一句话
-                - 语气参考画像里的说话风格，自然、口语化，不要书面汇报腔
+                - 用你的视角写：今天 ta 跟我聊了什么、我观察到 ta 的情绪怎么变化、我记住了哪句话
+                - 语气要用 ta 平时说话的风格（见画像里的语言风格、口头禅、语气词），自然、口语化，不要书面汇报腔
                 - 不要写"今天"开头重复太多次，不要写日期标题，不要编造对话里没有的事
+                - 可以用「我」指自己、用「ta」或画像里的称呼指 ta，不要把人称搞混
             """.trimIndent()
 
             val content = try {
-                aiRepository.chat(config, prompt, "画像：\n${profileBrief(profile)}\n\n当天聊天：\n$convo")
+                aiRepository.chat(
+                    config = config,
+                    systemPrompt = prompt,
+                    userInput = "画像：\n${profileBrief(profile)}\n\n当天聊天：\n$convo",
+                    usageTag = com.mgxd.mirror.data.db.entity.UsageLogEntity.SOURCE_DIARY
+                )
             } catch (e: Exception) {
                 return@withContext null
             }.trim()
@@ -1393,8 +1723,14 @@ class MirrorRepository(context: Context) {
         }
         messages += com.mgxd.mirror.data.network.ChatMessage("user", text.take(500))
 
+        // v2.1：访客链路不开启思考/搜索（保持轻量、不浪费额度）
         val reply = try {
-            aiRepository.chatStream(config, messages, onDelta = {})
+            aiRepository.chatStream(
+                config = config,
+                messages = messages,
+                usageTag = com.mgxd.mirror.data.db.entity.UsageLogEntity.SOURCE_OTHER,
+                onDelta = {}
+            ).text
         } catch (e: Exception) {
             null
         }
@@ -1481,7 +1817,13 @@ class MirrorRepository(context: Context) {
         temperature: Float,
         enableFallback: Boolean,
         timeoutSeconds: Int,
-        visionModel: String = ""
+        visionModel: String = "",
+        thinkingEnabled: Boolean? = null,
+        webSearchEnabled: Boolean? = null,
+        contextBudget: Int? = null,
+        priceHit: Float? = null,
+        priceMiss: Float? = null,
+        priceOut: Float? = null
     ) {
         val config = getApiConfig()
         // Base URL 智能归一化：填域名也会自动补全 /chat/completions 路径
@@ -1496,7 +1838,25 @@ class MirrorRepository(context: Context) {
         config.temperature = temperature
         config.enableFallback = enableFallback
         config.timeoutSeconds = timeoutSeconds
+        thinkingEnabled?.let { config.thinkingEnabled = it }
+        webSearchEnabled?.let { config.webSearchEnabled = it }
+        contextBudget?.let { config.contextBudget = it.coerceIn(2000, 1_000_000) }
+        priceHit?.let { config.priceHit = it.coerceAtLeast(0f) }
+        priceMiss?.let { config.priceMiss = it.coerceAtLeast(0f) }
+        priceOut?.let { config.priceOut = it.coerceAtLeast(0f) }
         db.apiConfigDao.upsert(config)
+    }
+
+    // ---------- 用量统计（v2.1） ----------
+
+    /** 某个时间点之后的用量汇总（sinceTs=0 表示全部） */
+    suspend fun getUsageTotals(sinceTs: Long = 0L): com.mgxd.mirror.data.db.dao.UsageTotals {
+        return db.usageLogDao.totals(sinceTs)
+    }
+
+    /** 清空用量记录 */
+    suspend fun clearUsageLogs() {
+        db.usageLogDao.clearAll()
     }
 
     /** 检测文本是否包含敏感信息 */
@@ -1504,3 +1864,6 @@ class MirrorRepository(context: Context) {
         return SensitiveDataMasker.mask(text) != text
     }
 }
+
+/** v2.1：历史候选上限（真正注入多少由 token 预算决定） */
+private const val HISTORY_CANDIDATE_LIMIT = 400

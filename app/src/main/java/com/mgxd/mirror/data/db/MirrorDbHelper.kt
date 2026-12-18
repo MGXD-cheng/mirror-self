@@ -30,7 +30,8 @@ class MirrorDbHelper(context: Context) :
         4 to ::migrateTo4,
         5 to ::migrateTo5,
         6 to ::migrateTo6,
-        7 to ::migrateTo7
+        7 to ::migrateTo7,
+        8 to ::migrateTo8
     )
 
     override fun onCreate(db: SQLiteDatabase) {
@@ -158,6 +159,29 @@ class MirrorDbHelper(context: Context) :
     }
 
     /**
+     * V7 → V8：v2.1 上下文 / 记忆 / 用量升级。
+     * - 新表 usage_log（缓存命中率与消费统计）
+     * - 新表 chat_summary（滚动摘要分块）
+     * - chat_message 新增 sourcesJson（联网搜索引用来源）
+     * - fact_memory 新增 usedCount（命中次数）
+     * - user_profile 新增 speechPatterns（口吻纠正规律）
+     * - api_config 新增思考模式 / 联网搜索 / 上下文预算 / 自定义计价
+     */
+    private fun migrateTo8(db: SQLiteDatabase) {
+        db.execSQL(TABLE_CREATE.getValue("usage_log"))
+        db.execSQL(TABLE_CREATE.getValue("chat_summary"))
+        db.execSQL("ALTER TABLE chat_message ADD COLUMN sourcesJson TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE fact_memory ADD COLUMN usedCount INTEGER NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE user_profile ADD COLUMN speechPatterns TEXT NOT NULL DEFAULT ''")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN thinkingEnabled INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN webSearchEnabled INTEGER NOT NULL DEFAULT 1")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN contextBudget INTEGER NOT NULL DEFAULT 32000")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN priceHit REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN priceMiss REAL NOT NULL DEFAULT 0")
+        db.execSQL("ALTER TABLE api_config ADD COLUMN priceOut REAL NOT NULL DEFAULT 0")
+    }
+
+    /**
      * 列级自愈：核对每张表的关键列，缺失则补上。
      * 用于修复"代码加列但忘记写迁移"造成的历史遗漏（老用户会报 no such column）。
      * PRAGMA 查询 + ALTER 均为幂等操作，可安全重复执行。
@@ -192,7 +216,7 @@ class MirrorDbHelper(context: Context) :
         private const val TAG = "MirrorDb"
 
         const val DB_NAME = "mirror.db"
-        const val DB_VERSION = 7
+        const val DB_VERSION = 8
 
         /** 全部建表语句（唯一结构描述源，onCreate 与迁移共用）。 */
         private val TABLE_CREATE: Map<String, String> = mapOf(
@@ -225,6 +249,7 @@ class MirrorDbHelper(context: Context) :
                         learningEvidence TEXT NOT NULL DEFAULT '',
                         personaLocked INTEGER NOT NULL DEFAULT 0,
                         speechCorrections TEXT NOT NULL DEFAULT '[]',
+                        speechPatterns TEXT NOT NULL DEFAULT '',
                         chatSummary TEXT NOT NULL DEFAULT '',
                         lockPin TEXT NOT NULL DEFAULT '',
                         onboardingDone INTEGER NOT NULL DEFAULT 0,
@@ -257,7 +282,8 @@ class MirrorDbHelper(context: Context) :
                         timestamp INTEGER NOT NULL DEFAULT 0,
                         isSensitive INTEGER NOT NULL DEFAULT 0,
                         status TEXT NOT NULL DEFAULT 'sent',
-                        imagePath TEXT NOT NULL DEFAULT ''
+                        imagePath TEXT NOT NULL DEFAULT '',
+                        sourcesJson TEXT NOT NULL DEFAULT ''
                     )
                     """.trimIndent(),
             "api_config" to
@@ -271,7 +297,13 @@ class MirrorDbHelper(context: Context) :
                         maxTokens INTEGER NOT NULL DEFAULT 1024,
                         temperature REAL NOT NULL DEFAULT 0.8,
                         enableFallback INTEGER NOT NULL DEFAULT 1,
-                        timeoutSeconds INTEGER NOT NULL DEFAULT 15
+                        timeoutSeconds INTEGER NOT NULL DEFAULT 15,
+                        thinkingEnabled INTEGER NOT NULL DEFAULT 1,
+                        webSearchEnabled INTEGER NOT NULL DEFAULT 1,
+                        contextBudget INTEGER NOT NULL DEFAULT 32000,
+                        priceHit REAL NOT NULL DEFAULT 0,
+                        priceMiss REAL NOT NULL DEFAULT 0,
+                        priceOut REAL NOT NULL DEFAULT 0
                     )
                     """.trimIndent(),
             "fact_memory" to
@@ -289,7 +321,8 @@ class MirrorDbHelper(context: Context) :
                         importance INTEGER NOT NULL DEFAULT 1,
                         status TEXT NOT NULL DEFAULT 'active',
                         eventDate TEXT NOT NULL DEFAULT '',
-                        isCompleted INTEGER NOT NULL DEFAULT 0
+                        isCompleted INTEGER NOT NULL DEFAULT 0,
+                        usedCount INTEGER NOT NULL DEFAULT 0
                     )
                     """.trimIndent(),
             "entity_ask" to
@@ -311,6 +344,34 @@ class MirrorDbHelper(context: Context) :
                         createdAt INTEGER NOT NULL DEFAULT 0,
                         updatedAt INTEGER NOT NULL DEFAULT 0
                     )
+                    """.trimIndent(),
+            "usage_log" to
+                    """
+                    CREATE TABLE IF NOT EXISTS usage_log (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        ts INTEGER NOT NULL DEFAULT 0,
+                        model TEXT NOT NULL DEFAULT '',
+                        source TEXT NOT NULL DEFAULT 'chat',
+                        hitTokens INTEGER NOT NULL DEFAULT 0,
+                        missTokens INTEGER NOT NULL DEFAULT 0,
+                        outTokens INTEGER NOT NULL DEFAULT 0,
+                        reasoningTokens INTEGER NOT NULL DEFAULT 0,
+                        searchCount INTEGER NOT NULL DEFAULT 0,
+                        cost REAL NOT NULL DEFAULT 0
+                    )
+                    """.trimIndent(),
+            "chat_summary" to
+                    """
+                    CREATE TABLE IF NOT EXISTS chat_summary (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        fromMsgId INTEGER NOT NULL DEFAULT 0,
+                        toMsgId INTEGER NOT NULL DEFAULT 0,
+                        fromTs INTEGER NOT NULL DEFAULT 0,
+                        toTs INTEGER NOT NULL DEFAULT 0,
+                        content TEXT NOT NULL DEFAULT '',
+                        msgCount INTEGER NOT NULL DEFAULT 0,
+                        createdAt INTEGER NOT NULL DEFAULT 0
+                    )
                     """.trimIndent()
         )
 
@@ -319,7 +380,9 @@ class MirrorDbHelper(context: Context) :
             "CREATE INDEX IF NOT EXISTS idx_schedule_date ON schedule_event(date)",
             "CREATE INDEX IF NOT EXISTS idx_chat_time ON chat_message(timestamp)",
             "CREATE INDEX IF NOT EXISTS idx_fact_status ON fact_memory(status)",
-            "CREATE INDEX IF NOT EXISTS idx_diary_date ON diary_entry(date)"
+            "CREATE INDEX IF NOT EXISTS idx_diary_date ON diary_entry(date)",
+            "CREATE INDEX IF NOT EXISTS idx_usage_ts ON usage_log(ts)",
+            "CREATE INDEX IF NOT EXISTS idx_summary_tots ON chat_summary(toTs)"
         )
 
         /**
@@ -339,6 +402,7 @@ class MirrorDbHelper(context: Context) :
                 "learningEvidence" to "TEXT NOT NULL DEFAULT ''",
                 "personaLocked" to "INTEGER NOT NULL DEFAULT 0",
                 "speechCorrections" to "TEXT NOT NULL DEFAULT '[]'",
+                "speechPatterns" to "TEXT NOT NULL DEFAULT ''",
                 "chatSummary" to "TEXT NOT NULL DEFAULT ''",
                 "lockPin" to "TEXT NOT NULL DEFAULT ''",
                 "mirrorName" to "TEXT NOT NULL DEFAULT '另一个我'",
@@ -358,7 +422,8 @@ class MirrorDbHelper(context: Context) :
             "chat_message" to listOf(
                 "isSensitive" to "INTEGER NOT NULL DEFAULT 0",
                 "status" to "TEXT NOT NULL DEFAULT 'sent'",
-                "imagePath" to "TEXT NOT NULL DEFAULT ''"
+                "imagePath" to "TEXT NOT NULL DEFAULT ''",
+                "sourcesJson" to "TEXT NOT NULL DEFAULT ''"
             ),
             "api_config" to listOf(
                 "model" to "TEXT NOT NULL DEFAULT 'deepseek-chat'",
@@ -366,7 +431,13 @@ class MirrorDbHelper(context: Context) :
                 "maxTokens" to "INTEGER NOT NULL DEFAULT 1024",
                 "temperature" to "REAL NOT NULL DEFAULT 0.8",
                 "enableFallback" to "INTEGER NOT NULL DEFAULT 1",
-                "timeoutSeconds" to "INTEGER NOT NULL DEFAULT 15"
+                "timeoutSeconds" to "INTEGER NOT NULL DEFAULT 15",
+                "thinkingEnabled" to "INTEGER NOT NULL DEFAULT 1",
+                "webSearchEnabled" to "INTEGER NOT NULL DEFAULT 1",
+                "contextBudget" to "INTEGER NOT NULL DEFAULT 32000",
+                "priceHit" to "REAL NOT NULL DEFAULT 0",
+                "priceMiss" to "REAL NOT NULL DEFAULT 0",
+                "priceOut" to "REAL NOT NULL DEFAULT 0"
             ),
             "fact_memory" to listOf(
                 "type" to "TEXT NOT NULL DEFAULT '事件'",
@@ -380,13 +451,34 @@ class MirrorDbHelper(context: Context) :
                 "importance" to "INTEGER NOT NULL DEFAULT 1",
                 "status" to "TEXT NOT NULL DEFAULT 'active'",
                 "eventDate" to "TEXT NOT NULL DEFAULT ''",
-                "isCompleted" to "INTEGER NOT NULL DEFAULT 0"
+                "isCompleted" to "INTEGER NOT NULL DEFAULT 0",
+                "usedCount" to "INTEGER NOT NULL DEFAULT 0"
             ),
             "entity_ask" to listOf(
                 "entityKey" to "TEXT NOT NULL DEFAULT ''",
                 "entityType" to "TEXT NOT NULL DEFAULT ''",
                 "askedAt" to "INTEGER NOT NULL DEFAULT 0",
                 "status" to "TEXT NOT NULL DEFAULT 'asked'"
+            ),
+            "usage_log" to listOf(
+                "ts" to "INTEGER NOT NULL DEFAULT 0",
+                "model" to "TEXT NOT NULL DEFAULT ''",
+                "source" to "TEXT NOT NULL DEFAULT 'chat'",
+                "hitTokens" to "INTEGER NOT NULL DEFAULT 0",
+                "missTokens" to "INTEGER NOT NULL DEFAULT 0",
+                "outTokens" to "INTEGER NOT NULL DEFAULT 0",
+                "reasoningTokens" to "INTEGER NOT NULL DEFAULT 0",
+                "searchCount" to "INTEGER NOT NULL DEFAULT 0",
+                "cost" to "REAL NOT NULL DEFAULT 0"
+            ),
+            "chat_summary" to listOf(
+                "fromMsgId" to "INTEGER NOT NULL DEFAULT 0",
+                "toMsgId" to "INTEGER NOT NULL DEFAULT 0",
+                "fromTs" to "INTEGER NOT NULL DEFAULT 0",
+                "toTs" to "INTEGER NOT NULL DEFAULT 0",
+                "content" to "TEXT NOT NULL DEFAULT ''",
+                "msgCount" to "INTEGER NOT NULL DEFAULT 0",
+                "createdAt" to "INTEGER NOT NULL DEFAULT 0"
             )
         )
     }

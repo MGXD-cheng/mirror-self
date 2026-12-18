@@ -61,6 +61,14 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val _streamingText = MutableStateFlow<String?>(null)
     val streamingText: StateFlow<String?> = _streamingText.asStateFlow()
 
+    /** v2.1：服务端联网搜索状态提示（如「正在搜索：xxx」） */
+    private val _searchStatus = MutableStateFlow<String?>(null)
+    val searchStatus: StateFlow<String?> = _searchStatus.asStateFlow()
+
+    /** v2.1：思考模式下的思考内容预览（reasoning_content，最多 200 字） */
+    private val _thinkingText = MutableStateFlow<String?>(null)
+    val thinkingText: StateFlow<String?> = _thinkingText.asStateFlow()
+
     /** 是否还有更早的历史（分页） */
     private val _hasMoreHistory = MutableStateFlow(false)
     val hasMoreHistory: StateFlow<Boolean> = _hasMoreHistory.asStateFlow()
@@ -337,6 +345,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _sending.value = true
             _streamingText.value = ""
             _chatNotice.value = null
+            _searchStatus.value = null
+            _thinkingText.value = null
 
             // 乐观上屏：先插一条临时消息（负 id 占位，落库后由刷新替换）
             val temp = ChatMessageEntity(
@@ -349,9 +359,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             _messages.value = _messages.value + temp
 
             try {
-                val result = repository.sendUserMessage(text.trim(), imagePath) { delta ->
+                val result = repository.sendUserMessage(
+                userInput = text.trim(),
+                imagePath = imagePath,
+                onDelta = { delta ->
                     _streamingText.value = (_streamingText.value ?: "") + delta
+                },
+                onThinkingDelta = { t ->
+                    // 思考过程只在还没开始输出正文时展示（前 200 字足够看）
+                    val cur = _thinkingText.value ?: ""
+                    if (cur.length < 200) _thinkingText.value = (cur + t).take(200)
+                },
+                onSearchEvent = { status ->
+                    _searchStatus.value = status
                 }
+            )
                 _streamingText.value = null
                 loadLatestMessages()
                 _profile.value = repository.getProfile()
@@ -365,6 +387,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             } finally {
                 _sending.value = false
                 _streamingText.value = null
+                _searchStatus.value = null
+                _thinkingText.value = null
             }
         }
     }
@@ -443,31 +467,28 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
      * 把"为什么不对 + 应该怎么说"作为一条纠正记录写入画像，随后立即生效。
      */
     fun correctSpeech(originalReply: String, correctedText: String) {
-        val rule = buildString {
-            if (correctedText.isNotBlank()) {
-                append("原句「").append(originalReply.take(60)).append("」应改成「")
-                append(correctedText.trim()).append("」这种说法")
-            } else {
-                append("说话方式需调整：").append(originalReply.take(60))
+        viewModelScope.launch {
+            try {
+                // v2.1：结构化记录 {原句, 改写, 时间}，≥3 条时自动让 AI 归纳说话规律（speechPatterns）
+                repository.recordSpeechCorrection(originalReply, correctedText)
+                _profile.value = repository.getProfile()
+                _chatNotice.value = null
+            } catch (e: Exception) {
+                _chatNotice.value = "口吻已记下，但保存失败：${e.message ?: "未知错误"}"
             }
         }
+    }
+
+    /** 手动让 AI 重新归纳一次「说话规律」（设置/画像页可用） */
+    fun resummarizeSpeechPatterns() {
         viewModelScope.launch {
-            val p = repository.getProfile()
-            val list = mutableListOf<String>()
             try {
-                val arr = org.json.JSONArray(p.speechCorrections)
-                for (i in 0 until arr.length()) {
-                    val s = arr.optString(i, "")
-                    if (s.isNotBlank()) list += s
-                }
+                repository.summarizeSpeechPatterns()
+                _profile.value = repository.getProfile()
+                _dataMessage.value = "说话规律已更新"
             } catch (e: Exception) {
-                // 忽略解析失败，按空列表处理
+                _dataMessage.value = "总结失败：${e.message ?: "未知错误"}"
             }
-            if (!list.contains(rule)) list += rule
-            // 最多保留最近 20 条纠正，避免提示词无限膨胀
-            p.speechCorrections = org.json.JSONArray(list.takeLast(20)).toString()
-            repository.saveProfile(p)
-            _profile.value = repository.getProfile()
         }
     }
 
@@ -720,7 +741,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 visionModel = config.visionModel,
                 maxTokens = config.maxTokens,
                 temperature = config.temperature,
-                enableFallback = config.enableFallback
+                enableFallback = config.enableFallback,
+                thinkingEnabled = config.thinkingEnabled,
+                webSearchEnabled = config.webSearchEnabled,
+                contextBudget = config.contextBudget,
+                priceHit = config.priceHit,
+                priceMiss = config.priceMiss,
+                priceOut = config.priceOut
             )
         }
     }
@@ -732,7 +759,13 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         maxTokens: Int,
         temperature: Float,
         enableFallback: Boolean,
-        visionModel: String = ""
+        visionModel: String = "",
+        thinkingEnabled: Boolean? = null,
+        webSearchEnabled: Boolean? = null,
+        contextBudget: Int? = null,
+        priceHit: Float? = null,
+        priceMiss: Float? = null,
+        priceOut: Float? = null
     ) {
         viewModelScope.launch {
             repository.saveApiConfig(
@@ -743,9 +776,52 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                 temperature = temperature,
                 enableFallback = enableFallback,
                 timeoutSeconds = 30,
-                visionModel = visionModel
+                visionModel = visionModel,
+                thinkingEnabled = thinkingEnabled,
+                webSearchEnabled = webSearchEnabled,
+                contextBudget = contextBudget,
+                priceHit = priceHit,
+                priceMiss = priceMiss,
+                priceOut = priceOut
             )
             loadApiConfig()
+        }
+    }
+
+    // ---- 用量统计（v2.1） ----
+
+    private val _usageToday = MutableStateFlow(com.mgxd.mirror.data.db.dao.UsageTotals())
+    val usageToday: StateFlow<com.mgxd.mirror.data.db.dao.UsageTotals> = _usageToday.asStateFlow()
+
+    private val _usageWeek = MutableStateFlow(com.mgxd.mirror.data.db.dao.UsageTotals())
+    val usageWeek: StateFlow<com.mgxd.mirror.data.db.dao.UsageTotals> = _usageWeek.asStateFlow()
+
+    private val _usageAll = MutableStateFlow(com.mgxd.mirror.data.db.dao.UsageTotals())
+    val usageAll: StateFlow<com.mgxd.mirror.data.db.dao.UsageTotals> = _usageAll.asStateFlow()
+
+    /** 刷新用量统计（今天 / 近 7 天 / 全部） */
+    fun loadUsageStats() {
+        viewModelScope.launch {
+            try {
+                val now = System.currentTimeMillis()
+                val zone = java.time.ZoneId.systemDefault()
+                val todayStart = LocalDate.now().atStartOfDay(zone).toInstant().toEpochMilli()
+                val weekStart = LocalDate.now().minusDays(6).atStartOfDay(zone).toInstant().toEpochMilli()
+                _usageToday.value = repository.getUsageTotals(todayStart)
+                _usageWeek.value = repository.getUsageTotals(weekStart)
+                _usageAll.value = repository.getUsageTotals(0L)
+            } catch (e: Exception) {
+                // 统计失败不影响主流程
+            }
+        }
+    }
+
+    /** 清空用量记录 */
+    fun clearUsageStats() {
+        viewModelScope.launch {
+            runCatching { repository.clearUsageLogs() }
+            loadUsageStats()
+            _dataMessage.value = "用量统计已清空"
         }
     }
 
@@ -797,5 +873,12 @@ data class ApiConfigUiState(
     val visionModel: String = "deepseek-flash",
     val maxTokens: Int = 1024,
     val temperature: Float = 0.8f,
-    val enableFallback: Boolean = true
+    val enableFallback: Boolean = true,
+    // v2.1
+    val thinkingEnabled: Boolean = true,
+    val webSearchEnabled: Boolean = true,
+    val contextBudget: Int = 32000,
+    val priceHit: Float = 0f,
+    val priceMiss: Float = 0f,
+    val priceOut: Float = 0f
 )

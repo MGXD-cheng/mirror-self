@@ -115,6 +115,30 @@ class ChatMessageDao(private val helper: SQLiteOpenHelper) {
         helper.writableDatabase.update("chat_message", values, "id = ?", arrayOf(id.toString()))
     }
 
+    /** 保存某条消息的联网引用来源（JSON 数组，v2.1） */
+    suspend fun updateSources(id: Long, sourcesJson: String) = withContext(Dispatchers.IO) {
+        val values = ContentValues().apply { put("sourcesJson", sourcesJson) }
+        helper.writableDatabase.update("chat_message", values, "id = ?", arrayOf(id.toString()))
+    }
+
+    /**
+     * 取某个时间区间内的消息（升序），供滚动摘要使用。
+     * 只取本人与镜像的对话，不含访客。
+     */
+    suspend fun getRangeAsc(fromTs: Long, toTs: Long, limit: Int = 200): List<ChatMessageEntity> =
+        withContext(Dispatchers.IO) {
+            val list = mutableListOf<ChatMessageEntity>()
+            helper.readableDatabase.query(
+                "chat_message", null,
+                "timestamp >= ? AND timestamp < ? AND sender NOT IN ('guest','guest_mirror')",
+                arrayOf(fromTs.toString(), toTs.toString()),
+                null, null, "timestamp ASC", limit.toString()
+            ).use { c ->
+                while (c.moveToNext()) list.add(c.toMessage())
+            }
+            list
+        }
+
     suspend fun delete(id: Long) = withContext(Dispatchers.IO) {
         helper.writableDatabase.delete("chat_message", "id = ?", arrayOf(id.toString()))
     }
@@ -141,6 +165,7 @@ class ChatMessageDao(private val helper: SQLiteOpenHelper) {
             put("isSensitive", if (isSensitive) 1 else 0)
             put("status", status)
             put("imagePath", imagePath)
+            put("sourcesJson", sourcesJson)
         }
     }
 
@@ -152,7 +177,8 @@ class ChatMessageDao(private val helper: SQLiteOpenHelper) {
             timestamp = getLong(getColumnIndexOrThrow("timestamp")),
             isSensitive = getIntOr("isSensitive", 0) == 1,
             status = getStringOr("status", ChatMessageEntity.STATUS_SENT),
-            imagePath = getStringOr("imagePath")
+            imagePath = getStringOr("imagePath"),
+            sourcesJson = getStringOr("sourcesJson")
         )
     }
 

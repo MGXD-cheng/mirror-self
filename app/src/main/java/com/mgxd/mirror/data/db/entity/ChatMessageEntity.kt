@@ -15,7 +15,13 @@ data class ChatMessageEntity(
     var status: String = STATUS_SENT,
 
     /** 本地图片路径（用户发送的图片消息，空=纯文本） */
-    var imagePath: String = ""
+    var imagePath: String = "",
+
+    /**
+     * 联网搜索引用来源（JSON 数组：[{"title":"...","url":"..."}]）。
+     * v2.1 起由 DeepSeek 服务端联网搜索（deepseek_web_search）返回，空=本条没有引用。
+     */
+    var sourcesJson: String = ""
 ) {
     companion object {
         const val STATUS_SENT = "sent"
